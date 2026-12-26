@@ -86,6 +86,67 @@ def test_a_greedy_query_bank_cannot_starve_the_other_legs(adapter, monkeypatch) 
         "bio_search", "search:departure", "search:launch", "search:hiring"}
 
 
+def test_a_long_watchlist_rotates_across_runs(adapter, monkeypatch) -> None:
+    """A watcher the clock cut off goes first next time, so the tail of a
+    77-name list is read too."""
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr("scout.ingest.twscrape_src.time.monotonic", lambda: clock.now)
+    read: list[str] = []
+
+    async def by_login(handle):
+        read.append(handle)
+        return _user(handle)
+
+    async def following(uid):
+        clock.now += 9
+        return [_user("someone")]
+
+    monkeypatch.setattr(adapter, "_user_by_login", by_login)
+    monkeypatch.setattr(adapter, "_following", following)
+    seeds = Seeds(watchlist=["a", "b", "C", "d"])
+
+    def run() -> list[str]:
+        read.clear()
+        asyncio.run(adapter.fetch_accounts(
+            seeds, max_accounts=50, time_budget_s=60, strategies={"graph"}))
+        return list(read)
+
+    assert run() == ["a", "b"]  # 30% of 60s is two 9s reads
+    assert run() == ["C", "d"]
+    assert run() == ["a", "b"]
+
+
+def test_new_follows_keep_to_their_share_and_convergence_goes_first(
+        adapter, monkeypatch) -> None:
+    follows = {"a": [_user("old")], "b": [_user("old")]}
+    ids = {_user(h).id: h for h in follows}
+
+    async def by_login(handle):
+        return _user(handle)
+
+    async def following(uid):
+        return follows[ids[uid]]
+
+    monkeypatch.setattr(adapter, "_user_by_login", by_login)
+    monkeypatch.setattr(adapter, "_following", following)
+    seeds = Seeds(watchlist=["a", "b"])
+
+    def run():
+        return asyncio.run(adapter.fetch_accounts(
+            seeds, max_accounts=10, strategies={"graph"}))
+
+    assert run() == []  # baseline
+    crowd = [_user(f"n{i}") for i in range(20)]
+    famous = _user("famous")
+    famous.followersCount = 10**6
+    follows["a"] = [famous, *crowd, _user("both")]
+    follows["b"] = [_user("both")]
+    found = {a.handle: a for a in run()}
+    assert len(found) == 4  # 40% of the cap
+    assert sorted(found["both"].followed_by) == ["a", "b"]
+    assert "famous" not in found
+
+
 def test_talent_watch_surfaces_only_the_person_who_left(adapter, monkeypatch) -> None:
     store = adapter.store
     store.record_bio("stayer", "Research @OpenAI")

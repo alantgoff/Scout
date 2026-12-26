@@ -884,6 +884,10 @@ silently widen its input set to all-time).
   follow graph, bio search and the hiring/launch queries never executed and the
   smart-money signals read 0 for everyone. A silent leg looks identical to a
   quiet market: check `accounts.sources` before concluding a signal is useless.
+- **Long watchlists rotate.** One run's graph share reads only part of a long
+  list, so `store.stalest_watchers_first` puts whoever was read longest ago
+  first. New follows are capped at `_GRAPH_ACCOUNT_SHARE` of the account cap,
+  taken by most new watchers and then smallest audience.
 - **Talent watch.** People search on the labs in `thesis.target_bios` (three
   rotating queries a run) records bios of people who work there now; they are
   NOT candidates. `talent_watch_per_run` of them are re-read per run, and one

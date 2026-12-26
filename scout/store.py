@@ -1665,6 +1665,16 @@ class Store:
         rows = list(self.db["follow_meta"].rows_where("watcher = ?", [watcher], limit=1))
         return rows[0]["first_snapshot_at"] if rows else None
 
+    def stalest_watchers_first(self, watchers: list[str]) -> list[str]:
+        """`watchers` ordered by when their follows were last read: never read
+        first, then oldest. Ties keep the watchlist's own order."""
+        if not self.db["follow_edges"].exists():
+            return list(watchers)
+        last_read = dict(self.db.execute(
+            "select watcher, max(last_seen) from follow_edges group by watcher"
+        ).fetchall())
+        return sorted(watchers, key=lambda w: last_read.get(w.lstrip("@").lower(), ""))
+
     def recent_watchers_for(self, handle: str, days: int) -> list[str]:
         """Watchers who NEWLY followed `handle` within the window.
 

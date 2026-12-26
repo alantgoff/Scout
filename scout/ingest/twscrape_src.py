@@ -36,8 +36,9 @@ _FOLLOWS_PER_TASTEMAKER = 100
 # Fixed twscrape pool entry; credentials are dummies, auth comes from cookies.
 _POOL_USERNAME = "scout_cookies"
 # Shares of the sourcing clock for the legs that run before the query bank,
-# and the most of the account cap bio search may take.
+# and the most of the account cap the follow graph and bio search may take.
 _GRAPH_SHARE = 0.30
+_GRAPH_ACCOUNT_SHARE = 0.40
 _TALENT_SHARE = 0.15
 _BIO_SHARE = 0.20
 _BIO_ACCOUNT_SHARE = 0.35
@@ -296,11 +297,15 @@ class TwscrapeSource(SourceAdapter):
         #    accounts followed RECENTLY. Cold start: a watcher's first snapshot
         #    is baseline-only, so this strategy starts yielding from run 2.
         if enabled("graph"):
-            start_leg(_GRAPH_SHARE)
+            start_leg(_GRAPH_SHARE, max_accounts * _GRAPH_ACCOUNT_SHARE)
             cold_start = 0
+            read = 0
             follow_lists: list[tuple[str, dict[str, TwUser]]] = []
-            for watcher in seeds.watchers:
-                if full() or out_of_time():
+            # A long watchlist does not fit in one run's share of the clock, so
+            # whoever was read longest ago goes first and the rest wait a run.
+            watchers = self.store.stalest_watchers_first(seeds.watchers)
+            for watcher in watchers:
+                if out_of_time():
                     break
                 handle = watcher.lstrip("@")
                 try:
@@ -318,6 +323,7 @@ class TwscrapeSource(SourceAdapter):
                 self.store.record_follow_snapshot(
                     handle, [u.username for u in follows]
                 )
+                read += 1
                 if is_first_snapshot:
                     cold_start += 1
                     continue  # baseline only — new-follow diffing starts next run
@@ -329,10 +335,25 @@ class TwscrapeSource(SourceAdapter):
                 # follow_edges scan per followee (that was O(watchers² ×
                 # follows²) as the edge table grew run over run).
                 recent_map = self.store.recent_watchers_map(recent_follow_days)
+                fresh: dict[str, tuple[TwUser, list[str]]] = {}
                 for handle, by_handle in follow_lists:
                     for followee, user_obj in by_handle.items():
                         if recent_map.get(followee):
-                            add(user_obj, "graph", watcher=handle)
+                            fresh.setdefault(followee, (user_obj, []))[1].append(handle)
+                # Most new watchers first, then the smallest audience, so the
+                # leg's account share goes to people few others have noticed.
+                for user_obj, handles in sorted(
+                    fresh.values(),
+                    key=lambda pair: (-len(recent_map[pair[0].username.lower()]),
+                                      pair[0].followersCount or 0),
+                ):
+                    for handle in handles:
+                        add(user_obj, "graph", watcher=handle)
+            if read < len(watchers):
+                _console.print(
+                    f"[dim]graph: read {read} of {len(watchers)} watchers; "
+                    "the others go first next run.[/dim]"
+                )
             if cold_start:
                 _console.print(
                     f"[dim]graph: baselined {cold_start} watcher(s) — new-follow "
