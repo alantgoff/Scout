@@ -75,6 +75,78 @@ def matches_any(text: str, terms: list[str]) -> bool:
     return any(_keyword_pattern(term).search(text) for term in terms if term)
 
 
+# Words that appear in thesis terms without saying what the thesis is ABOUT.
+# "AI for legal" is about legal; "novel model architectures" is about
+# architectures. Everything left after these is a distinctive token.
+_GENERIC_WORDS = frozenset(
+    "a an and at by for from in into is it of on or the to via with "
+    "ai ml llm llms artificial intelligence machine learning "
+    "build building built new novel proprietary stealth startup startups "
+    "company companies founder founders data dataset model models foundation "
+    "training trained tuned fine tuning specific domain expert vertical "
+    "platform software saas system systems tech technology technologies tool "
+    "tools infrastructure infra open source".split()
+)
+_AI_WORDS = re.compile(
+    r"\b(ai|a\.i\.|ml|llms?|agents?|agentic|artificial intelligence|"
+    r"machine learning|inference|neural)\b", re.IGNORECASE)
+
+
+@lru_cache(maxsize=32)
+def _distinctive(terms: tuple[str, ...]) -> tuple[str, ...]:
+    out: dict[str, None] = {}
+    for term in terms:
+        for word in re.findall(r"[a-z0-9]+", term.lower()):
+            if len(word) >= 3 and word not in _GENERIC_WORDS:
+                out[word] = None
+    return tuple(out)
+
+
+def distinctive_tokens(thesis: Thesis) -> list[str]:
+    """The words that make this thesis this thesis: sectors first, then
+    keywords, generic vocabulary dropped, order preserved."""
+    return list(_distinctive((*thesis.sectors, *thesis.keywords)))
+
+
+@lru_cache(maxsize=512)
+def _token_pattern(token: str) -> re.Pattern[str]:
+    # Match the stem, so "finance" finds "financial" and "robotics" finds
+    # "robots". Never fewer than five letters: "agent" must not find "agency",
+    # and "architectures" must not find "archive".
+    if len(token) < 6:
+        return re.compile(rf"\b{re.escape(token)}s?\b", re.IGNORECASE)
+    stem = token[: max(5, len(token) - 3)]
+    return re.compile(rf"\b{re.escape(stem)}\w*", re.IGNORECASE)
+
+
+def relevance(text: str, thesis: Thesis) -> float:
+    """How on-thesis a piece of text looks BEFORE anything is spent on it, 0..1.
+
+    `matches_any` answers "does it contain one of my phrases", which is the
+    wrong gate for a directory or a feed: ProcIndex ("AI accounting team…",
+    tagged Finance) contains no phrase from a thesis listing "AI for finance"
+    and was dropped before anyone looked. This grades instead, so a caller can
+    rank and cap rather than discard:
+
+      1.0  a thesis phrase, verbatim
+      0.8  two or more distinctive thesis words
+      0.5  one distinctive word
+      0.25 only "it is an AI company", when the thesis is an AI thesis
+      0.0  nothing (or 1.0 when the thesis names no terms at all)
+    """
+    terms = [*thesis.keywords, *thesis.sectors]
+    if not terms:
+        return 1.0
+    if matches_any(text, terms):
+        return 1.0
+    hits = sum(1 for t in distinctive_tokens(thesis) if _token_pattern(t).search(text))
+    if hits:
+        return 0.8 if hits > 1 else 0.5
+    if _AI_WORDS.search(" ".join(terms)) and _AI_WORDS.search(text):
+        return 0.25
+    return 0.0
+
+
 def _bio_intent(account: Account, thesis: Thesis) -> Signal:
     matched = [
         term for term in thesis.keywords if _keyword_pattern(term).search(account.bio)
@@ -165,11 +237,73 @@ def intent_appeared(previous_bio: str | None, new_bio: str, thesis: Thesis) -> b
     return bool(hits(new_bio) - hits(previous_bio))
 
 
+_PAST_MARKER = r"(?:ex|prev|previously|former|formerly|past|left|was)"
+
+
+def target_orgs(thesis: Thesis) -> list[str]:
+    """The employers behind thesis.target_bios: "ex-OpenAI" and
+    "prev @OpenAI" are both about "openai". Lowercased, order preserved."""
+    out: dict[str, None] = {}
+    for marker in thesis.target_bios:
+        org = re.sub(rf"^\s*{_PAST_MARKER}\b[\s\-:@]*", "", marker, flags=re.IGNORECASE)
+        org = org.strip(" @").lower()
+        if len(org) >= 3:
+            out[org] = None
+    return list(out)
+
+
+def _employment(bio: str, org: str) -> str:
+    """"current" | "past" | "" — how a bio mentions an employer."""
+    name = _SEPARATORS.join(re.escape(p) for p in org.split())
+    if not re.search(rf"(?<![a-z0-9]){name}(?![a-z0-9])", bio, re.IGNORECASE):
+        return ""
+    # "ex-Google, ex-OpenAI" and "prev @OpenAI": the marker sits just before.
+    if re.search(rf"\b{_PAST_MARKER}\b[\s\-:@]*(?:(?:at|the)\s+)?@?{name}(?![a-z0-9])",
+                 bio, re.IGNORECASE):
+        return "past"
+    return "current"
+
+
+_ROLE_WORDS = re.compile(
+    r"\b(research\w*|engineer\w*|scientist|staff|mts|product|design\w*|infra\w*|"
+    r"lead\w*|head|director|working|cto|vp|intern|phd|team)\b", re.IGNORECASE)
+
+
+def works_at(bio: str, org: str) -> bool:
+    """Does this bio read as someone who works there NOW? A bare mention is
+    not enough: stock commentators and fans name Nvidia and xAI all day."""
+    if _employment(bio, org) != "current":
+        return False
+    name = _SEPARATORS.join(re.escape(p) for p in org.split())
+    return bool(re.search(rf"(?:@\s?|\bat\s+){name}(?![a-z0-9])", bio, re.IGNORECASE)
+                or _ROLE_WORDS.search(bio))
+
+
+def employer_left(previous_bio: str | None, new_bio: str, thesis: Thesis) -> str:
+    """The target employer this person's bio stopped claiming, or "".
+
+    People edit "Research @OpenAI" to "ex-OpenAI", or just delete it, weeks
+    before they announce anything. Both count. A bio cleared to nothing does
+    not: an empty bio says the person went quiet, not that they left.
+    """
+    if not previous_bio or not new_bio.strip():
+        return ""
+    for org in target_orgs(thesis):
+        if (works_at(previous_bio, org)
+                and _employment(new_bio, org) != "current"):
+            return org
+    return ""
+
+
 def _bio_change(account: Account) -> Signal:
+    if account.left_employer:
+        detail = f"bio no longer says they work at {account.left_employer}"
+    else:
+        detail = "intent language newly appeared in bio" if account.bio_changed else ""
     return Signal(
         name="bio_change",
-        value=1.0 if account.bio_changed else 0.0,
-        detail="intent language newly appeared in bio" if account.bio_changed else "",
+        value=1.0 if account.bio_changed or account.left_employer else 0.0,
+        detail=detail,
     )
 
 

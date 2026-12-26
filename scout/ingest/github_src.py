@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from rich.console import Console
@@ -44,6 +45,11 @@ _API = "https://api.github.com"
 _REPO_WINDOW_DAYS = 90
 _MIN_STARS = 10
 _REPOS_PER_TOPIC = 30
+_FRESH_WINDOW_DAYS = 21
+_FRESH_STARS = "5..150"
+# Unauthenticated, GitHub allows 60 core calls an hour and each owner costs
+# up to two. Past this the rest only fail, slowly and one line at a time.
+_MAX_OWNERS_NO_TOKEN = 25
 _SEARCH_PAUSE_S = 2.5  # stay far under the Search API per-minute limit
 # Owner-profile fan-out. These are CORE API calls (5,000/hr with a token,
 # 60/hr without) — not the throttled Search API — so a small concurrent
@@ -72,6 +78,7 @@ def parse_repo_owners(search_response: dict[str, Any]) -> list[dict[str, Any]]:
             "repo_url": repo.get("html_url", ""),
             "repo_name": repo.get("full_name", ""),
             "stars": repo.get("stargazers_count", 0),
+            "homepage": repo.get("homepage") or "",
             "owner_type": owner.get("type", "User"),
         }
     return list(seen.values())
@@ -106,6 +113,25 @@ def profile_to_site(profile: dict[str, Any]) -> str | None:
     if company_domain(blog, "github.com") is None:
         return None
     return normalize_site_url(blog)
+
+
+# Free hosting for a project page: a demo or docs site, not a company domain.
+_PROJECT_HOSTS = (
+    "github.io", "vercel.app", "netlify.app", "pages.dev", "readthedocs.io",
+    "herokuapp.com", "streamlit.app", "hf.space", "fly.dev", "onrender.com",
+    "web.app", "gitbook.io", "notion.site", "replit.app",
+)
+
+
+def owner_site(profile: dict[str, Any], homepage: str = "") -> str | None:
+    """(pure, tested) The company site behind a repo: the owner's profile
+    link, else the repo's own homepage field, free project hosts excluded."""
+    for candidate in (profile.get("blog"), homepage):
+        site = profile_to_site({"blog": candidate})
+        host = (urlparse(site).hostname or "") if site else ""
+        if site and not any(host == h or host.endswith("." + h) for h in _PROJECT_HOSTS):
+            return site
+    return None
 
 
 class GitHubSource(DiscoverySource):
@@ -149,8 +175,19 @@ class GitHubSource(DiscoverySource):
 
         async with httpx.AsyncClient(headers=self._headers()) as client:
             owners: dict[str, dict[str, Any]] = {}
-            for topic in seeds.github_topics:
-                query = f"topic:{topic} created:>{created_after} stars:>={_MIN_STARS}"
+            # Two looks per topic. Sorted by stars alone, a topic returns its
+            # thirty most famous new repos, which is the list everyone has.
+            # The second look is the same topic while it is still small.
+            fresh_after = (
+                datetime.now(timezone.utc) - timedelta(days=_FRESH_WINDOW_DAYS)
+            ).strftime("%Y-%m-%d")
+            queries = [
+                q for topic in seeds.github_topics for q in (
+                    f"topic:{topic} created:>{created_after} stars:>={_MIN_STARS}",
+                    f"topic:{topic} created:>{fresh_after} stars:{_FRESH_STARS}",
+                )
+            ]
+            for query in queries:
                 try:
                     data = await self._get(
                         client,
@@ -161,7 +198,7 @@ class GitHubSource(DiscoverySource):
                         per_page=_REPOS_PER_TOPIC,
                     )
                 except Exception as exc:
-                    _console.print(f"[yellow]github topic {topic!r} failed:[/] {exc}")
+                    _console.print(f"[yellow]github search {query!r} failed:[/] {exc}")
                     continue
                 for owner in parse_repo_owners(data):
                     owners.setdefault(owner["login"].lower(), owner)
@@ -170,6 +207,15 @@ class GitHubSource(DiscoverySource):
             # baseline the star_velocity signal reads on later runs.
             self.store.record_repo_stars(
                 [(o["repo_url"], o["stars"]) for o in owners.values()])
+
+            if not self.settings.github_token and len(owners) > _MAX_OWNERS_NO_TOKEN:
+                _console.print(
+                    f"[yellow]github: no GITHUB_TOKEN, so only {_MAX_OWNERS_NO_TOKEN} of "
+                    f"{len(owners)} repo owners can be looked up this run. A free token "
+                    "lifts this.[/]")
+                scored = self.store.last_scored_map()
+                order = sorted(owners, key=lambda k: k in scored)
+                owners = {k: owners[k] for k in order[:_MAX_OWNERS_NO_TOKEN]}
 
             semaphore = asyncio.Semaphore(_PROFILE_CONCURRENCY)
 
@@ -204,6 +250,7 @@ class GitHubSource(DiscoverySource):
                 login = owner["login"]
                 x_handle = profile_to_x_handle(profile, socials)
                 bio = profile.get("bio") or profile.get("description") or ""
+                site = owner_site(profile, owner.get("homepage", ""))
                 if x_handle:
                     accounts.append(
                         Account(
@@ -211,7 +258,10 @@ class GitHubSource(DiscoverySource):
                             handle=x_handle,
                             name=profile.get("name") or login,
                             bio=bio,
-                            website=owner["repo_url"],
+                            # The company's site when there is one: it is what
+                            # the classifier reads. The repo stays as evidence
+                            # in github_repo either way.
+                            website=site or owner["repo_url"],
                             followers=profile.get("followers", 0),
                             source="github",
                             github_repo=owner["repo_url"],
@@ -219,7 +269,7 @@ class GitHubSource(DiscoverySource):
                             fetched_at=now,
                         )
                     )
-                elif (site := profile_to_site(profile)) and domain_slug(site):
+                elif site and domain_slug(site):
                     # No X handle, but a real site: key it by domain, exactly
                     # as `scout add <domain>` would, so it is scoreable now
                     # and merges onto the X handle if one ever turns up.

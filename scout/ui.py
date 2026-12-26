@@ -168,7 +168,7 @@ SIGNAL_HELP = {
     "bio_intent": "Bio matches a thesis keyword ('stealth', 'building something new', …)",
     "smart_money_convergence": "Multiple watchlist investors NEWLY followed this account — the strongest X signal",
     "departure_signal": "Bio shows a departure marker from target_bios ('ex-OpenAI', …)",
-    "bio_change": "Stealth/intent language newly APPEARED in the bio since last seen",
+    "bio_change": "Stealth/intent language newly appeared in the bio, or it stopped naming a target employer, since last seen",
     "smart_money_follow": "Followed by watchlist members at all, any age (saturates at 3)",
     "launch_traction": "Recent tweet with launch language and high engagement/followers",
     "builder_evidence": "GitHub or personal-site link in the bio",
@@ -177,6 +177,7 @@ SIGNAL_HELP = {
     "source_corroboration": "Independently surfaced by 2+ discovery strategies (search + GitHub + graph…)",
 }
 
+from scout.window import early_call  # noqa: E402
 from scout.status import (  # noqa: E402 — vocabulary shared with non-UI writers
     FUNNEL_STAGES,
     LABEL_TO_STATUS,
@@ -3104,7 +3105,7 @@ def _render_startup_feed() -> None:
             query = st.text_input("Search", key="feed_q", persist_state="session",
                                   placeholder="name, bio, sector, tags…")
             lift_sort = f"{thesis.firm_name or 'Value-add'} lift"
-            sort_by = st.selectbox("Sort by", ["Score", "Quality", "Score change", "Thesis fit",
+            sort_by = st.selectbox("Sort by", ["Score", "Earliest", "Quality", "Score change", "Thesis fit",
                                                lift_sort, "Warm paths", "Followers"],
                                    key="feed_sort", persist_state="session")
             with st.popover(f"Filters · {n_active}" if n_active else "Filters",
@@ -3191,6 +3192,10 @@ def _render_startup_feed() -> None:
         if sort_by == "Thesis fit":
             shown.sort(key=lambda p: -(p[0].llm.thesis_fit
                                        if p[0].llm and p[0].llm.thesis_fit is not None else -1))
+        elif sort_by == "Earliest":
+            # Early and changing first; people nobody has judged go last.
+            shown.sort(key=lambda p: -(call.score if (call := early_call(p[0], thesis))
+                                       else -1.0))
         elif sort_by == "Quality":
             shown.sort(key=lambda p: -(qs if (qs := company_quality(p[0].llm, thesis)) is not None
                                        else -1.0))
@@ -4639,6 +4644,8 @@ def _thesis_tune() -> None:
                     "signal_params": SignalParams(
                         traction_floor=tf, traction_saturation=ts,
                         traction_window_days=int(tw), convergence_full_credit=int(cf),
+                        signal_full_points=params.signal_full_points,
+                        round_multipliers=params.round_multipliers,
                         star_velocity_full=int(sv), star_velocity_window_days=int(svw),
                         stage_mismatch_multiplier=sm,
                         score_weight_quality=wq, score_weight_fit=wf,

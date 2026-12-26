@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
+from itertools import zip_longest
 from datetime import datetime, timezone
 
 from rich.console import Console
@@ -22,6 +24,7 @@ from twscrape.models import User as TwUser
 from scout.config import Seeds, Settings
 from scout.ingest.base import SourceAdapter
 from scout.models import Account, Tweet
+from scout.signals.heuristics import works_at
 from scout.store import Store
 
 _console = Console()
@@ -32,6 +35,20 @@ _TWEETS_PER_SEED = 100
 _FOLLOWS_PER_TASTEMAKER = 100
 # Fixed twscrape pool entry; credentials are dummies, auth comes from cookies.
 _POOL_USERNAME = "scout_cookies"
+# Shares of the sourcing clock for the legs that run before the query bank,
+# and the most of the account cap bio search may take.
+_GRAPH_SHARE = 0.30
+_TALENT_SHARE = 0.15
+_BIO_SHARE = 0.20
+_BIO_ACCOUNT_SHARE = 0.35
+
+
+def interleave_queries(bank: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """(pure, tested) One query per category in turn, order kept within each."""
+    by_category: dict[str, list[tuple[str, str]]] = {}
+    for category, query in bank:
+        by_category.setdefault(category, []).append((category, query))
+    return [pair for turn in zip_longest(*by_category.values()) for pair in turn if pair]
 
 _retry = retry(
     reraise=True,
@@ -94,6 +111,17 @@ def _to_tweet(t: TwTweet) -> Tweet:
         retweets=t.retweetCount,
         replies=t.replyCount,
     )
+
+
+def talent_queries(orgs: list[str], day: int, per_run: int = 3) -> list[str]:
+    """(pure, tested) Today's people-search queries, rotating so that every
+    employer and role gets a turn over successive days."""
+    bank = [f"{org} {role}" for role in ("research", "engineer", "member of technical staff")
+            for org in orgs]
+    if not bank:
+        return []
+    start = day * per_run % len(bank)
+    return list(dict.fromkeys(bank[(start + i) % len(bank)] for i in range(per_run)))
 
 
 class TwscrapeSource(SourceAdapter):
@@ -178,6 +206,8 @@ class TwscrapeSource(SourceAdapter):
         search_categories: set[str] | None = None,
         recent_follow_days: int = 30,
         time_budget_s: float | None = None,
+        talent_orgs: list[str] | None = None,
+        talent_limit: int = 0,
     ) -> list[Account]:
         """Run seed strategies; `strategies` filters to a subset of
         {"lists", "searches", "bio", "graph"} (None = all), and
@@ -197,6 +227,8 @@ class TwscrapeSource(SourceAdapter):
             time.monotonic() + time_budget_s if time_budget_s is not None else None
         )
         budget_announced = False
+        leg_deadline = deadline
+        leg_cap = max_accounts
 
         def out_of_time() -> bool:
             nonlocal budget_announced
@@ -208,24 +240,33 @@ class TwscrapeSource(SourceAdapter):
                         f"reached — continuing with {len(found)} accounts.[/]"
                     )
                 return True
-            return False
+            return leg_deadline is not None and time.monotonic() >= leg_deadline
 
         async def bounded(coro):
             """Cap a network call at the remaining budget (twscrape sleeps
             through rate-limit windows INSIDE calls — this cuts that short)."""
-            if deadline is None:
+            if leg_deadline is None:
                 return await coro
-            remaining = deadline - time.monotonic()
+            remaining = leg_deadline - time.monotonic()
             if remaining <= 0:
                 coro.close()
                 raise TimeoutError("sourcing time budget reached")
             return await asyncio.wait_for(coro, timeout=remaining)
 
+        def start_leg(time_share: float | None, account_share: float | None = None) -> None:
+            """Give the next leg its share of the clock and of the accounts."""
+            nonlocal leg_deadline, leg_cap
+            leg_deadline = deadline
+            if deadline is not None and time_share is not None:
+                leg_deadline = min(deadline, time.monotonic() + time_budget_s * time_share)
+            leg_cap = (max_accounts if account_share is None
+                       else min(max_accounts, len(found) + math.ceil(account_share)))
+
         def enabled(name: str) -> bool:
             return strategies is None or name in strategies
 
         def full() -> bool:
-            return len(found) >= max_accounts
+            return len(found) >= leg_cap
 
         def add(user: TwUser, source: str, watcher: str | None = None) -> None:
             key = user.username.lower()
@@ -244,71 +285,18 @@ class TwscrapeSource(SourceAdapter):
             if watcher and watcher not in account.followed_by:
                 account.followed_by.append(watcher)
 
-        # 1) lists — membership roll first; timeline authors as the fallback
-        #    (see module docstring)
-        for list_id in seeds.lists if enabled("lists") else []:
-            if full() or out_of_time():
-                break
-            try:
-                members = await bounded(self._list_members(int(list_id)))
-            except Exception as exc:
-                _console.print(
-                    f"[yellow]list {list_id} members failed ({exc}) — "
-                    "falling back to timeline authors[/]"
-                )
-                members = None
-            if members is not None:
-                for user in members:
-                    add(user, "list")
-                continue
-            try:
-                tweets = await bounded(self._list_timeline(int(list_id)))
-            except Exception as exc:
-                _console.print(f"[yellow]list {list_id} failed:[/] {exc}")
-                continue
-            self.store.upsert_tweets([_to_tweet(t) for t in tweets])
-            for t in tweets:
-                add(t.user, "list")
-
-        # 2) query bank — labeled searches; result tweets double as cached tweets
-        for category, query in seeds.all_searches if enabled("searches") else []:
-            if search_categories is not None and category not in search_categories:
-                continue
-            if full() or out_of_time():
-                break
-            try:
-                tweets = await bounded(self._search(query))
-            except Exception as exc:
-                _console.print(f"[yellow]search {query!r} failed:[/] {exc}")
-                continue
-            self.store.upsert_tweets([_to_tweet(t) for t in tweets])
-            for t in tweets:
-                add(t.user, f"search:{category}")
-            # Yield attribution: which query surfaced whom, kept forever —
-            # the input to the query scoreboard that prunes the bank.
-            self.store.record_query_hits(
-                query, category, [t.user.username for t in tweets])
-
-        # 3) bio/people search — reaches BIOS ("ex-openai", "stealth"), which
-        #    tweet search cannot; web-only capability, hence twscrape-only.
-        for query in seeds.bio_searches if enabled("bio") else []:
-            if full() or out_of_time():
-                break
-            try:
-                users = await bounded(self._search_user(query))
-            except Exception as exc:
-                _console.print(f"[yellow]bio search {query!r} failed:[/] {exc}")
-                continue
-            for user in users:
-                add(user, "bio_search")
-            self.store.record_query_hits(
-                query, "bio", [u.username for u in users])
-
-        # 4) watchlist graph hop — snapshot each watcher's following list into
+        # ORDER MATTERS. The query bank used to run first and fill
+        # max_accounts by itself, so the follow graph, bio search and the
+        # later query categories never ran in any run: every account in the
+        # first live database came from two of the five categories. Rare,
+        # high-signal legs now go first, each on a share of the clock, and the
+        # query bank takes what is left.
+        # 1) watchlist graph hop — snapshot each watcher's following list into
         #    the store (first_seen diffing happens there), then surface only
         #    accounts followed RECENTLY. Cold start: a watcher's first snapshot
         #    is baseline-only, so this strategy starts yielding from run 2.
         if enabled("graph"):
+            start_leg(_GRAPH_SHARE)
             cold_start = 0
             follow_lists: list[tuple[str, dict[str, TwUser]]] = []
             for watcher in seeds.watchers:
@@ -350,6 +338,126 @@ class TwscrapeSource(SourceAdapter):
                     f"[dim]graph: baselined {cold_start} watcher(s) — new-follow "
                     "detection activates on the next run.[/dim]"
                 )
+
+        # 2) talent watch — re-read the bios of people already known to work at
+        #    a target employer. "Research @OpenAI" becoming "ex-OpenAI" is the
+        #    earliest public sign of a new company, and only a tool that kept
+        #    yesterday's bio can see it (heuristics.employer_left).
+        if enabled("graph") and talent_orgs and talent_limit > 0:
+            start_leg(_TALENT_SHARE)
+            pool = dict(self.store.latest_bios())  # least recently read first
+            # Grow the pool a little each run: people search for each target
+            # employer in rotation. These people are only remembered, never
+            # sent to classification; they still have jobs.
+            day = datetime.now(timezone.utc).toordinal()
+            for query in talent_queries(talent_orgs, day):
+                if out_of_time():
+                    break
+                try:
+                    users = await bounded(self._search_user(query))
+                except Exception as exc:
+                    _console.print(f"[yellow]talent search {query!r} failed:[/] {exc}")
+                    continue
+                for user in users:
+                    text = user.rawDescription or ""
+                    if (user.username.lower() not in pool
+                            and any(works_at(text, org) for org in talent_orgs)):
+                        self.store.record_bio(user.username, text)
+            watched = [h for h, text in pool.items()
+                       if any(works_at(text, org) for org in talent_orgs)]
+            still_there: list[Account] = []
+            left = 0
+            for handle in watched[:talent_limit]:
+                if out_of_time():
+                    break
+                try:
+                    user = await bounded(self._user_by_login(handle))
+                except Exception as exc:
+                    _console.print(f"[yellow]talent watch @{handle} failed:[/] {exc}")
+                    continue
+                if user is None:
+                    continue
+                if any(works_at(user.rawDescription or "", org) for org in talent_orgs):
+                    still_there.append(_to_account(user, source="talent"))
+                else:
+                    # The old bio stays in the store until enrichment compares
+                    # the two and names the employer they left.
+                    left += 1
+                    add(user, "talent")
+            self.store.upsert_accounts(still_there)  # moves them to the back of the queue
+            if watched:
+                _console.print(
+                    f"[dim]talent watch: {len(watched)} lab people known, "
+                    f"{len(still_there) + left} re-read, {left} changed their bio.[/dim]")
+
+        # 3) lists — membership roll first; timeline authors as the fallback
+        #    (see module docstring)
+        start_leg(None)
+        for list_id in seeds.lists if enabled("lists") else []:
+            if full() or out_of_time():
+                break
+            try:
+                members = await bounded(self._list_members(int(list_id)))
+            except Exception as exc:
+                _console.print(
+                    f"[yellow]list {list_id} members failed ({exc}) — "
+                    "falling back to timeline authors[/]"
+                )
+                members = None
+            if members is not None:
+                for user in members:
+                    add(user, "list")
+                continue
+            try:
+                tweets = await bounded(self._list_timeline(int(list_id)))
+            except Exception as exc:
+                _console.print(f"[yellow]list {list_id} failed:[/] {exc}")
+                continue
+            self.store.upsert_tweets([_to_tweet(t) for t in tweets])
+            for t in tweets:
+                add(t.user, "list")
+
+        # 4) bio/people search — reaches BIOS ("ex-openai", "stealth"), which
+        #    tweet search cannot; web-only capability, hence twscrape-only.
+        start_leg(_BIO_SHARE, max_accounts * _BIO_ACCOUNT_SHARE)
+        for query in seeds.bio_searches if enabled("bio") else []:
+            if full() or out_of_time():
+                break
+            try:
+                users = await bounded(self._search_user(query))
+            except Exception as exc:
+                _console.print(f"[yellow]bio search {query!r} failed:[/] {exc}")
+                continue
+            for user in users:
+                add(user, "bio_search")
+            self.store.record_query_hits(
+                query, "bio", [u.username for u in users])
+
+        # 5) query bank — labeled searches; result tweets double as cached
+        #    tweets. Categories take turns and each query gets an equal share
+        #    of the room left, so the last query is as likely to run as the
+        #    first.
+        start_leg(None)
+        bank = interleave_queries(
+            [(c, q) for c, q in seeds.all_searches
+             if search_categories is None or c in search_categories]
+        ) if enabled("searches") else []
+        for position, (category, query) in enumerate(bank):
+            start_leg(None, max((max_accounts - len(found)) / (len(bank) - position), 1))
+            if full() or out_of_time():
+                break
+            try:
+                tweets = await bounded(self._search(query))
+            except Exception as exc:
+                _console.print(f"[yellow]search {query!r} failed:[/] {exc}")
+                continue
+            self.store.upsert_tweets([_to_tweet(t) for t in tweets])
+            for t in tweets:
+                add(t.user, f"search:{category}")
+            # Yield attribution: which query surfaced whom, kept forever —
+            # the input to the query scoreboard that prunes the bank.
+            self.store.record_query_hits(
+                query, category, [t.user.username for t in tweets])
 
         # Batched persistence for everything the legs above surfaced.
         self.store.upsert_accounts(list(found.values()))

@@ -1754,6 +1754,78 @@ def locate_company(
     return domain, handle, meta
 
 
+FUNDING_MAX_SEARCHES = 2
+
+_FUNDING_SYSTEM = """You check ONE fact about ONE startup: has it publicly announced a funding \
+round? Use web_search (at most {max_searches} searches).
+
+Return ONLY a JSON object:
+{{"stage": "pre_seed"|"seed"|"series_a"|"series_b"|"series_c_plus"|null, "amount": str|null, \
+"investors": [str], "date": "YYYY-MM-DD"|null, "source_url": str|null}}
+
+Rules:
+- Report the company's MOST RECENT announced round, exactly as announced. Never estimate.
+- source_url is the page where you read it. No page, no round: return stage null.
+- Many startups share a name. The page must be about the company at the domain given, or clearly \
+describe the same product. If you cannot tell, return stage null.
+- An accelerator batch (Y Combinator, Techstars) on its own is "pre_seed".
+- null means you searched and found nothing. That is a useful answer."""
+
+
+def parse_funding(text: str) -> dict | None:
+    """(pure, tested) The lookup's JSON → {stage, amount, investors, date,
+    source_url}, {} for "searched, found none", None when unreadable. A round
+    without a source URL is "found none": same rule as every other round."""
+    try:
+        data = json.loads(_strip_code_fences(text))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    url = data.get("source_url")
+    stage = LLMVerdict._norm_funding_stage(data.get("stage"))
+    if (stage in (None, "unknown", "bootstrapped") or not isinstance(url, str)
+            or not url.startswith(("http://", "https://"))):
+        return {}
+    when = data.get("date")
+    investors = data.get("investors")
+    return {
+        "stage": stage,
+        "amount": data["amount"] if isinstance(data.get("amount"), str) else None,
+        "investors": [str(x) for x in investors if x] if isinstance(investors, list) else [],
+        "date": when if isinstance(when, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", when) else None,
+        "source_url": url,
+    }
+
+
+def check_funding(
+    company: str, domain: str, summary: str, settings: Settings, *, store=None,
+) -> dict | None:
+    """Has this company already announced a round? See parse_funding for the
+    shape; None means the lookup did not happen, so nothing may be concluded.
+
+    The classifier reads a bio, some tweets and a website, and none of those
+    mention a raise. Octen's $10M seed had been in the press for three months
+    when Scout listed its funding as unknown.
+    """
+    if not settings.anthropic_api_key:
+        return None
+    meta: dict = {"searches": 0, "fetches": 0, "sources": []}
+    response = _run_research_stream(
+        _client(settings, RESEARCH_TIMEOUT_S), settings,
+        _FUNDING_SYSTEM.format(max_searches=FUNDING_MAX_SEARCHES),
+        f"Company: {company}\nDomain: {domain or 'unknown'}\nWhat it does: {summary[:400]}\n",
+        True, None, meta,
+        max_tokens=500, max_searches=FUNDING_MAX_SEARCHES, max_fetches=0,
+        max_continuations=1,
+    )
+    _record_agent_spend(store, settings, "funding", meta)
+    if not meta["searches"]:
+        return None  # answered from memory: not evidence
+    return parse_funding("".join(
+        b.text for b in response.content if getattr(b, "type", None) == "text"))
+
+
 def research_company(
     domain: str,
     settings: Settings,

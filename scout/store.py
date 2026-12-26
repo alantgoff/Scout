@@ -476,6 +476,7 @@ class Store:
             # persist stale values.
             row.pop("recent_followed_by", None)
             row.pop("bio_changed", None)
+            row.pop("left_employer", None)
             row.pop("star_velocity", None)
             rows.append(row)
         self.db["accounts"].upsert_all(rows, pk="id", alter=True)
@@ -502,6 +503,7 @@ class Store:
         # Drop stale enrichment columns from pre-v2 rows; recomputed per run.
         row.pop("recent_followed_by", None)
         row.pop("bio_changed", None)
+        row.pop("left_employer", None)
         row.pop("star_velocity", None)
         return Account.model_validate(row)
 
@@ -526,6 +528,7 @@ class Store:
             row["sources"] = json.loads(row.get("sources") or "[]")
             row.pop("recent_followed_by", None)
             row.pop("bio_changed", None)
+            row.pop("left_employer", None)
             row.pop("star_velocity", None)
             accounts.append(Account.model_validate(row))
         return accounts
@@ -1869,6 +1872,51 @@ class Store:
                 }
             )
             return latest
+
+    def latest_bios(self) -> list[tuple[str, str]]:
+        """(handle, latest bio), least recently re-read first: the rotation
+        the talent watch works through (ingest/twscrape_src.py)."""
+        if not self.db["bio_snapshots"].exists():
+            return []
+        fetched = "''"
+        join = ""
+        if self.db["accounts"].exists():
+            fetched = "coalesce(max(a.fetched_at), '')"
+            join = "left join accounts a on lower(a.handle) = b.handle"
+        rows = self.db.execute(
+            f"""
+            select b.handle, b.bio, {fetched} as fetched
+            from bio_snapshots b {join}
+            where b.seen_at = (select max(x.seen_at) from bio_snapshots x
+                               where x.handle = b.handle)
+            group by b.handle order by fetched, b.handle
+            """
+        ).fetchall()
+        return [(r[0], r[1] or "") for r in rows]
+
+    # --------------------------------------------------------- funding checks
+
+    def record_funding_check(self, handle: str, result: dict) -> None:
+        """What a funding lookup found for one company, found or not."""
+        with self.write_tx():
+            self.db["funding_checks"].upsert(
+                {"handle": handle.lstrip("@").lower(),
+                 "checked_at": datetime.now(timezone.utc).isoformat(),
+                 "result_json": json.dumps(result)},
+                pk="handle", alter=True)
+
+    def funding_checks(self, days: int) -> dict[str, dict]:
+        """Lookups still standing, by lowercased handle. A round that was found
+        never expires; "none found" does, because companies go on to raise."""
+        if not self.db["funding_checks"].exists():
+            return {}
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        out: dict[str, dict] = {}
+        for row in self.db["funding_checks"].rows:
+            result = json.loads(row["result_json"] or "{}")
+            if result.get("stage") or row["checked_at"] >= cutoff:
+                out[row["handle"]] = {**result, "checked_at": row["checked_at"]}
+        return out
 
     # --------------------------------------------------------- unlinked leads
 

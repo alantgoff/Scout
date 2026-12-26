@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from scout import rubric as rubric_mod
 from scout.config import Thesis
 from scout.models import Lead, LLMVerdict
+from scout.window import entry_window
 
 
 class CriterionScore(BaseModel):
@@ -182,18 +183,25 @@ def score_components(lead: Lead, thesis: Thesis) -> dict:
     'scorecard' — the (ScorecardResult, [SectionScore]) detail behind the
     quality component, or None for legacy/heuristics-only leads."""
     denom = sum(thesis.weights.values())
+    full = thesis.signal_params.signal_full_points
+    if full > 0:
+        denom = min(denom, full)
     for signal in lead.signals:
         signal.weight = thesis.weights.get(signal.name, 0.0)
     raw = sum(s.value * s.weight for s in lead.signals)
     independent = sum(s.value * s.weight for s in lead.signals
                       if s.name in INDEPENDENT_SIGNALS)
+    # Past saturation, keep the independent SHARE of what counted.
+    counted = min(raw, denom)
+    if raw > 0:
+        independent *= counted / raw
     verdict = lead.llm
     fit = None
     if verdict is not None and verdict.thesis_fit is not None:
         fit = 100.0 * min(max(verdict.thesis_fit, 0.0), 1.0)
     scorecard = scorecard_score(verdict, thesis)
     return {
-        "signals": 100.0 * raw / denom if denom else None,
+        "signals": 100.0 * counted / denom if denom else None,
         "quality": scorecard[0].total if scorecard else quality_score(verdict, thesis),
         "fit": fit,
         "scorecard": scorecard,
@@ -208,7 +216,8 @@ def score_leads(leads: list[Lead], thesis: Thesis) -> list[Lead]:
     """Fill signal weights from the thesis, compute scores, rank descending.
 
     The full calculation (mirrored by `score_breakdown` for the UI):
-      signals = 100 × Σ(value_i × weight_i) / Σ(all thesis weights)
+      signals = 100 × Σ(value_i × weight_i) / signal_full_points, capped at
+                100 (Σ of all weights when that is smaller, or set to 0)
       quality = scorecard rollup (scorecard_score: 1–3 criteria → sub-
                 weighted section averages → 0–100 over present sections);
                 legacy verdicts: quality_score over the flat v7 dims
@@ -220,6 +229,9 @@ def score_leads(leads: list[Lead], thesis: Thesis) -> list[Lead]:
                               INDEPENDENT_SIGNALS pass through unscaled
       × 0.2                   when the verdict says not-a-founder
       × stage multiplier      when the verdict's stage is off-target
+      × entry window          already raised a later round, no longer
+                              independent, or a widely followed company
+                              account (scout/window.py)
       × value-add multiplier  (1-w) + w × value_add_fit — off by default
       × ungrounded multiplier when the product claim never traced to
                               evidence (audit "unverifiable", or unaudited
@@ -385,6 +397,13 @@ def score_breakdown(
                 score,
             )
         )
+    # A thesis that targets scaling companies is not looking for early ones.
+    if "scaling" not in thesis.target_stages or len(thesis.target_stages) == 4:
+        window = entry_window(lead, params)
+        if window.multiplier < 1.0:
+            score *= window.multiplier
+            steps.append((f"× {window.multiplier:.2f} entry window "
+                          f"({'; '.join(window.reasons)})", score))
     # Value-add fit only enters the math when opted into (weight > 0) —
     # at the default 0 it stays a purely informational dimension.
     if verdict.value_add_fit is not None and params.value_add_weight > 0:

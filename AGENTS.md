@@ -391,6 +391,14 @@ scout/
                     `scout resolve`; store.unresolved_leads interleaves
                     sources so a filing day cannot starve headlines. No
                     stage label is ever inferred from an amount.
+  window.py         Entry window, pure. entry_window(lead, params) is the
+                    multiplier score_breakdown applies for being LATE:
+                    announced round (signal_params.round_multipliers), no
+                    longer independent, a widely followed COMPANY account.
+                    Never a founder's own following, never an unknown round.
+                    early_call(lead, thesis) is the separate "meet them first"
+                    ranking (`scout early`, the feed's "Earliest" sort), with
+                    no confidence discount. Off for scaling-only theses.
   graph.py          The knowledge graph, pure: typed evidence-carrying
                     edges (investor/person/lab/watcher/company) derived from
                     fields the pipeline already sourced — funding_investors,
@@ -758,11 +766,11 @@ from store history, not by adapters — `recent_followed_by`, `bio_changed`,
 sighting that lands on an already-tracked handle — the first time a company
 found on X AND in a feed corroborates itself):
 
-| signal | fires on |
+| signal (`signals` = 100 × points / 45, capped) | fires on |
 |---|---|
 | bio_intent | thesis keyword in bio |
 | departure_signal | target_bios marker in bio (literal substring) |
-| bio_change | intent language *newly appeared* in bio vs prior snapshot |
+| bio_change | intent language *newly appeared* in bio vs prior snapshot, or the bio stopped naming a target employer (`left_employer`) |
 | smart_money_follow | watchlist follows this account (any age; saturates at 3) |
 | smart_money_convergence | watchlist follows that are NEW this window (2+ = full) |
 | launch_traction | recent launch-y tweet with engagement/followers > floor |
@@ -867,6 +875,28 @@ through the ledger so a triaged lead missing from the latest run never degrades.
 silently widen its input set to all-time).
 
 ---
+
+### Finding people early: what must keep working
+
+- **twscrape leg order.** `fetch_accounts` runs graph → talent watch → lists →
+  bio search → query bank, each early leg on a share of the clock. The query
+  bank used to go first and fill `max_accounts` alone, so in every live run the
+  follow graph, bio search and the hiring/launch queries never executed and the
+  smart-money signals read 0 for everyone. A silent leg looks identical to a
+  quiet market: check `accounts.sources` before concluding a signal is useless.
+- **Talent watch.** People search on the labs in `thesis.target_bios` (three
+  rotating queries a run) records bios of people who work there now; they are
+  NOT candidates. `talent_watch_per_run` of them are re-read per run, and one
+  whose bio stopped naming the lab becomes a candidate with
+  `Account.left_employer` set (fires `bio_change`, bypasses the TTL skip).
+- **Relevance is graded** (`heuristics.relevance`), not gated on an exact
+  phrase. YC ranks by it and takes `yc_max_per_run` unseen companies.
+- **Signals saturate** at `signal_params.signal_full_points` (45). Dividing by
+  every weight made the strongest event worth ~2 points of final score.
+- **Funding lookup** (`cli._funding_pass` → `agents.check_funding`, stored in
+  `funding_checks`). Runs after scoring on the top unchecked leads. Needs a
+  source URL and at least one real search. Deliberately NOT an outcome: it
+  finds rounds announced before Scout saw the company, which are misses.
 
 ## 7. Invariants you must not break
 

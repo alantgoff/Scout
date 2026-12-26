@@ -26,6 +26,9 @@ DEFAULT_WEIGHTS: dict[str, float] = {
 
 
 def make_thesis(weights: dict[str, float] | None = None, **kw) -> Thesis:
+    # signal_full_points=0 divides by the sum of every weight, which is the
+    # arithmetic these tests spell out; saturation has its own in test_window.
+    kw.setdefault("signal_params", SignalParams(signal_full_points=0))
     return Thesis(weights=DEFAULT_WEIGHTS if weights is None else weights, **kw)
 
 

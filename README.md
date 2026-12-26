@@ -170,7 +170,11 @@ Each lead is then scored on three components:
 These blend (currently 35 / 50 / 15 — fit outweighs quality deliberately, so a
 well-built off-thesis company can't outrank an on-thesis one), then pass
 through multipliers for classifier confidence, evidence grounding, and stage
-match. A second adversarial pass audits the top verdicts against their own
+match, and by the **entry window**: a company that already announced a Series A
+or later, was acquired, or has a widely followed company account ranks lower.
+Before the ranking is final, Scout searches for rounds the top leads have
+already announced (up to 8 per run, within the daily cap). An unknown round is
+never penalised. A second adversarial pass audits the top verdicts against their own
 evidence and corrects what the first pass overstated.
 
 Runs are incremental: everything fetched is cached, and accounts scored within
@@ -283,6 +287,11 @@ publish      Render docs/ as a read-only phone app — Startups (search/sort/
   --vercel                 deploy docs/ to Vercel — password-protected via
                            the bundled middleware (DIGEST_PASSWORD)
   --auto                   push and/or deploy wherever configured
+early        Who to meet before anyone else: startups ranked by how early they
+             are and how much has just changed around them (a bio that stopped
+             naming OpenAI, new investor follows), not by how proven they
+             look. Reads stored data, costs nothing. Also a feed sort.
+  --limit N
 budget       Today's spend envelope + Claude and X API ledgers
 intros [company]   Warm-intro paths: who in your network connects to a
              company. Graded by who you'd ask — ●●● your firm already backs

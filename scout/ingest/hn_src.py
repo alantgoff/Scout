@@ -31,6 +31,7 @@ from tenacity import (
 from scout.config import Seeds, Settings, Thesis
 from scout.ingest.base import DiscoverySource
 from scout.models import Account, UnlinkedLead
+from scout.signals.heuristics import distinctive_tokens, relevance
 from scout.web import company_domain, domain_slug, normalize_site_url
 from scout.store import Store
 
@@ -39,6 +40,7 @@ _console = Console()
 _API = "https://hn.algolia.com/api/v1"
 _WINDOW_DAYS = 30
 _HITS_PER_QUERY = 50
+_MAX_QUERIES = 12
 
 _X_LINK_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:twitter\.com|x\.com)/(@?[A-Za-z0-9_]{1,15})\b",
@@ -102,13 +104,15 @@ def parse_hn_hits(
             slug = domain_slug(domain) if domain else ""
             if slug:
                 site = normalize_site_url(story_url)
-                shown = re.sub(r"^show hn:\s*", "", title, flags=re.I).strip() or title
+                shown = re.sub(r"^(?:show|launch) hn:\s*", "", title, flags=re.I).strip() or title
                 accounts.append(
                     Account(
                         id=f"hn:{slug}",
                         handle=slug,
                         name=shown[:120] or author,
-                        bio=f"{title} — Show HN by {author}"[:280],
+                        bio=(f"{title} — by {author}"
+                             if title.lower().startswith("launch hn")
+                             else f"{title} — Show HN by {author}")[:280],
                         website=site,
                         profile_url=site,
                         source="hn",
@@ -147,7 +151,10 @@ class HackerNewsSource(DiscoverySource):
     ) -> tuple[list[Account], list[UnlinkedLead]]:
         now = datetime.now(timezone.utc)
         cutoff = int((now - timedelta(days=_WINDOW_DAYS)).timestamp())
-        terms = thesis.sectors or ["ai"]
+        # One distinctive word per query. Algolia requires every word of a
+        # query to match, so searching "domain-specific foundation models"
+        # verbatim returned next to nothing.
+        terms = distinctive_tokens(thesis)[:_MAX_QUERIES] or ["ai"]
         accounts: list[Account] = []
         unlinked: list[UnlinkedLead] = []
 
@@ -171,6 +178,26 @@ class HackerNewsSource(DiscoverySource):
                 )
                 accounts.extend(got_accounts)
                 unlinked.extend(got_unlinked)
+
+            # 1b) Launch HN: YC companies announcing themselves, usually with
+            # the founders in the thread. Not tagged show_hn, so the search
+            # above never sees them.
+            try:
+                data = await self._get(
+                    client, "/search_by_date", query='"Launch HN"', tags="story",
+                    numericFilters=f"created_at_i>{cutoff}",
+                    hitsPerPage=_HITS_PER_QUERY,
+                )
+                launches = [
+                    h for h in data.get("hits", [])
+                    if (h.get("title") or "").lower().startswith("launch hn")
+                    and relevance(f"{h.get('title')} {h.get('story_text') or ''}", thesis) > 0
+                ]
+                got_accounts, got_unlinked = parse_hn_hits(launches, now=now)
+                accounts.extend(got_accounts)
+                unlinked.extend(got_unlinked)
+            except Exception as exc:
+                _console.print(f"[yellow]hn launch search failed:[/] {exc}")
 
             # 2) Latest "Who wants to be hired?" thread — comments matching thesis
             try:
