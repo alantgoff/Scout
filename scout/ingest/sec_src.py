@@ -270,9 +270,11 @@ def looks_like_vehicle(name: str) -> bool:
 
 def is_startup_filing(
     filing: Filing, industries: list[str], max_offering_usd: int,
+    growth_max_usd: int = 0,
 ) -> tuple[bool, str]:
     """(pure, tested) Whether a Form D describes an operating startup raising
-    a seed-sized round. Returns (keep, reason) so a run log can say why a
+    a seed-sized round, or with `growth_max_usd` set, a larger one up to that
+    (where company age no longer disqualifies). Returns (keep, reason) so a run log can say why a
     filing was dropped. Empty `industries` means every non-fund industry."""
     if filing.is_pooled_fund or filing.industry == POOLED_FUND_INDUSTRY:
         return False, "pooled investment fund"
@@ -284,6 +286,8 @@ def is_startup_filing(
     amount = filing.amount
     if amount is None:
         return False, "indefinite offering, nothing sold"
+    if max_offering_usd < amount <= growth_max_usd:
+        return True, "growth-sized"
     if amount > max_offering_usd:
         return False, f"${amount:,} exceeds SEC_MAX_OFFERING_USD"
     if filing.year_inc == "over5":
@@ -299,6 +303,11 @@ def money(value: int | None) -> str:
     if value >= 1_000:
         return f"${value / 1_000:.0f}K"
     return f"${value}"
+
+
+# Marks a filing kept for the growth track, so the resolver can give those
+# their own turn (store.unresolved_leads) instead of crowding out seed rounds.
+GROWTH_FILING_NOTE = "growth-sized raise"
 
 
 def filing_bio(filing: Filing) -> str:
@@ -433,7 +442,9 @@ class SECSource(DiscoverySource):
                 to_store: list[dict[str, Any]] = []
                 for filing in filings:
                     keep, reason = is_startup_filing(
-                        filing, seeds.sec_industries, self.settings.sec_max_offering_usd)
+                        filing, seeds.sec_industries, self.settings.sec_max_offering_usd,
+                        growth_max_usd=(self.settings.sec_growth_max_offering_usd
+                                        if "growth" in thesis.tracks else 0))
                     if not keep:
                         dropped += 1
                         continue
@@ -446,7 +457,8 @@ class SECSource(DiscoverySource):
                     elif not filing.is_amendment and not self.store.filings_for_cik(filing.cik):
                         unlinked.append(UnlinkedLead(
                             source="sec", ref=filing.url, name=filing.issuer,
-                            bio=filing_bio(filing), url=filing.url, found_at=now,
+                            bio=(filing_bio(filing)[:250] + f" · {GROWTH_FILING_NOTE}"
+                                 if reason == "growth-sized" else filing_bio(filing)), url=filing.url, found_at=now,
                         ))
                 self.store.record_filings(to_store)
                 self.store.mark_sec_day(day.isoformat(), len(to_store))

@@ -46,6 +46,7 @@ from scout.models import (
     LedgerEntry,
 )
 from scout.score import scorecard_score
+from scout.tracks import track_of
 from scout.status import FUNNEL_STAGES, STATUS_LABELS
 from scout.store import Store
 
@@ -264,8 +265,10 @@ def digest_context(store: Store, thesis: Thesis) -> dict:
     """Every store read the page needs, in one dict — so rendering is pure
     and each view is testable against the same context."""
     from scout.graph import company_node
+    from scout.score import rescore_stale_entries
 
-    ledger = store.load_lead_ledger()
+    ledger = rescore_stale_entries(
+        store.load_lead_ledger(), thesis, store.stale_handles(thesis.id))
     pipeline = store.all_pipeline()
     pairs = [(e.lead, e) for e in ledger]
     edges = store.all_graph_edges()
@@ -403,7 +406,12 @@ def render_page(context: dict, thesis: Thesis) -> str:
     startup_cards = "\n".join(
         _card(p, e, secs, row_for(p), startup=True, firm=thesis.firm_name,
               thesis=thesis, connections=connections.get(ckey_of(p)))
-        for p, e, secs in context["startups"]
+        for p, e, secs in context["startups"] if track_of(p, thesis) == "early"
+    )
+    growth_cards = "\n".join(
+        _card(p, e, secs, row_for(p), startup=True, firm=thesis.firm_name,
+              thesis=thesis, connections=connections.get(ckey_of(p)))
+        for p, e, secs in context["startups"] if track_of(p, thesis) == "growth"
     )
     watch_cards = "\n".join(
         _card(x, e, [], row_for(x), startup=False, firm=thesis.firm_name,
@@ -537,9 +545,13 @@ footer {{ color:var(--muted); font-size:0.72rem; margin-top:24px; text-align:cen
     <option value="4">Series B</option><option value="5">Series C+</option>
     <option value="6">Unknown</option></select>
 </div>
-<h2>Launched startups</h2>
+<h2>Early stage</h2>
 <div id="list-startups">
 {startup_cards or '<div class="why">Nothing yet — run a scan.</div>'}
+</div>
+<h2>Growth stage</h2>
+<div id="list-growth">
+{growth_cards or '<div class="why">Nothing yet — run a scan.</div>'}
 </div>
 <h2>Pre-launch watch</h2>
 <div id="list-watch">
@@ -626,7 +638,7 @@ derived from cited evidence. Drag, zoom, click to trace.</div>
         && (!fround.value || c.dataset.roundrank === fround.value);
       c.style.display = ok ? "" : "none";
     }});
-    ["list-startups", "list-watch"].forEach(function (id) {{
+    ["list-startups", "list-growth", "list-watch"].forEach(function (id) {{
       var list = document.getElementById(id);
       var cards = Array.prototype.slice.call(list.querySelectorAll(".card"));
       cards.sort(function (a, b) {{

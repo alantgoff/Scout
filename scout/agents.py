@@ -104,6 +104,7 @@ class StrategyProposal(BaseModel):
     searches_stealth_intent: list[str] = Field(default_factory=list)
     searches_hiring: list[str] = Field(default_factory=list)
     searches_launch: list[str] = Field(default_factory=list)
+    searches_growth: list[str] = Field(default_factory=list)
     bio_searches: list[str] = Field(default_factory=list)
     github_topics: list[str] = Field(default_factory=list)
     watchlist: list[str] = Field(default_factory=list)  # suggested investor handles
@@ -124,6 +125,7 @@ scout's signals and what each config list drives:
   - searches_stealth_intent: new-venture intent language
   - searches_hiring: founding-team hiring posts (a founder hiring reveals themselves)
   - searches_launch: just-launched announcements
+  - searches_growth: companies announcing a Series A, B or C, or a scale milestone (revenue, customers), in this thesis's field
 - bio_searches: short bio keyword phrases for X people-search ("ex-openai", "stealth ai")
 - github_topics: GitHub repo topics to scan for fresh, starred repos (lowercase-hyphenated existing topic names)
 - watchlist: X handles of investors/operators whose NEW follows are treated as signal (follow-graph diffing). Suggest well-known, real, active accounts relevant to the thesis; never invent handles.
@@ -133,7 +135,7 @@ Given the user's thesis, produce the complete configuration. Be surgical: 4-8 en
 - rationale: 3-5 sentences explaining the strategy — what the highest-precision signals for this thesis are and why these queries/watchlist capture them
 
 Respond with ONLY a JSON object:
-{"thesis": str, "rationale": str, "target_stages": [str], "keywords": [str], "target_bios": [str], "sectors": [str], "disqualifiers": [str], "launch_phrases": [str], "searches_departure": [str], "searches_stealth_intent": [str], "searches_hiring": [str], "searches_launch": [str], "bio_searches": [str], "github_topics": [str], "watchlist": [str]}"""
+{"thesis": str, "rationale": str, "target_stages": [str], "keywords": [str], "target_bios": [str], "sectors": [str], "disqualifiers": [str], "launch_phrases": [str], "searches_departure": [str], "searches_stealth_intent": [str], "searches_hiring": [str], "searches_launch": [str], "searches_growth": [str], "bio_searches": [str], "github_topics": [str], "watchlist": [str]}"""
 
 
 _BRIEF_SYSTEM = """You are a venture analyst writing an internal pre-call brief on a \
@@ -877,6 +879,7 @@ _STRATEGY_STAGES: list[tuple[str, str]] = [
     ("searches_stealth_intent", "Stealth-intent searches"),
     ("searches_hiring", "Founding-team hiring searches"),
     ("searches_launch", "Just-launched searches"),
+    ("searches_growth", "Growth-stage searches"),
     ("bio_searches", "Bio searches"),
     ("github_topics", "GitHub topics"),
     ("watchlist", "Investor watchlist"),
@@ -1020,6 +1023,7 @@ def apply_strategy(
             ),
             "searches_hiring": keep(proposal.searches_hiring, seeds.searches_hiring),
             "searches_launch": keep(proposal.searches_launch, seeds.searches_launch),
+            "searches_growth": keep(proposal.searches_growth, seeds.searches_growth),
             "bio_searches": keep(proposal.bio_searches, seeds.bio_searches),
             "github_topics": keep(proposal.github_topics, seeds.github_topics),
             "watchlist": keep(proposal.watchlist, seeds.watchers),

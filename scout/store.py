@@ -1963,7 +1963,8 @@ class Store:
         """Unlinked leads the resolver has not yet worked, interleaved by
         source (newest first within each) so no one source starves the
         others: an SEC filing day would otherwise fill the whole daily
-        allowance before a single headline was looked at.
+        allowance before a single headline was looked at. Growth-sized Form
+        Ds take turns separately from seed-sized ones for the same reason.
 
         Only sources whose entries describe a COMPANY: RSS headlines, HN
         posts, Form D issuers. GitHub owners with no site are people, and
@@ -1980,6 +1981,13 @@ class Store:
                 where, [cutoff, source], order_by="found_at desc", limit=limit)]
             for source in sources
         ]
+        from scout.ingest.sec_src import GROWTH_FILING_NOTE  # avoids an import cycle
+
+        def growth_filing(lead: UnlinkedLead) -> bool:
+            return lead.source == "sec" and GROWTH_FILING_NOTE in lead.bio
+
+        per_source = [[x for x in rows if not growth_filing(x)] for rows in per_source] + [
+            [x for rows in per_source for x in rows if growth_filing(x)]]
         out: list[UnlinkedLead] = []
         for i in range(max((len(rows) for rows in per_source), default=0)):
             for rows in per_source:

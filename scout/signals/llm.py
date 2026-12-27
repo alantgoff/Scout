@@ -154,7 +154,7 @@ def _system_prompt(thesis: Thesis) -> str:
     context = {
         "thesis": thesis.thesis,
         "sectors": ", ".join(thesis.sectors),
-        "stages": ", ".join(thesis.target_stages),
+        "stages": ", ".join(thesis.hunted_stages),
         "firm": thesis.firm_name or "the firm",
         "value_add": "\n".join(
             f"- {lever.key} — {lever.label}: {lever.description}"

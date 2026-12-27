@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from scout import rubric
+from scout.tracks import TRACKS
 
 # The budget ledger + cache DB lives in the user's home dir so the $25 spend
 # guard is enforced no matter which directory scout is run from. Override
@@ -202,7 +203,7 @@ STAGE_SEARCH_CATEGORIES: dict[str, set[str]] = {
     "idea": {"departure", "search"},
     "stealth": {"departure", "stealth_intent", "hiring", "search"},
     "launched": {"launch", "hiring", "search"},
-    "scaling": {"launch", "search"},
+    "scaling": {"launch", "growth", "search"},
 }
 
 # Which supplementary discovery sources fit each stage.
@@ -317,6 +318,9 @@ class Thesis(BaseModel):
     )
     # Which company stages to hunt (drives search strategy AND scoring fit).
     target_stages: list[str] = Field(default_factory=lambda: list(STAGES))
+    # Which rounds to invest in (scout/tracks.py): "early" = pre-seed and seed,
+    # "growth" = Series B and C. Each track ranks separately, by its own rules.
+    tracks: list[str] = Field(default_factory=lambda: list(TRACKS))
     signal_params: SignalParams = Field(default_factory=SignalParams)
     # The firm whose value-add the classifier scores leads against.
     firm_name: str = "Headline"
@@ -328,23 +332,37 @@ class Thesis(BaseModel):
     # Empty = built-in default.
     llm_prompt: str = ""
 
+    @field_validator("tracks")
+    @classmethod
+    def _known_tracks(cls, value: list[str]) -> list[str]:
+        return [t for t in TRACKS if t in value] or list(TRACKS)
+
+    @property
+    def hunted_stages(self) -> list[str]:
+        """Company stages worth finding: `target_stages` for the early track,
+        plus "scaling" when growth is on."""
+        wanted = set(self.target_stages) if "early" in self.tracks else set()
+        if "growth" in self.tracks:
+            wanted.add("scaling")
+        return [s for s in STAGES if s in wanted]
+
     @property
     def active_search_categories(self) -> set[str]:
         cats: set[str] = set()
-        for stage in self.target_stages:
+        for stage in self.hunted_stages:
             cats |= STAGE_SEARCH_CATEGORIES.get(stage, set())
         return cats or {"search"}
 
     @property
     def active_discovery_sources(self) -> set[str]:
         srcs: set[str] = set()
-        for stage in self.target_stages:
+        for stage in self.hunted_stages:
             srcs |= STAGE_DISCOVERY_SOURCES.get(stage, set())
         return srcs
 
     @property
     def bio_graph_active(self) -> bool:
-        return any(stage in STAGE_BIO_GRAPH for stage in self.target_stages)
+        return any(stage in STAGE_BIO_GRAPH for stage in self.hunted_stages)
 
 
 DEFAULT_SEC_INDUSTRIES = [
@@ -366,6 +384,8 @@ class Seeds(BaseModel):
     searches_stealth_intent: list[str] = Field(default_factory=list)
     searches_hiring: list[str] = Field(default_factory=list)
     searches_launch: list[str] = Field(default_factory=list)  # just-launched language
+    # Raise announcements and scale milestones, posted by company accounts.
+    searches_growth: list[str] = Field(default_factory=list)
     bio_searches: list[str] = Field(default_factory=list)  # twscrape people search
     # arXiv categories to sweep (cs.LG, cs.AI, cs.CL, …). Targeting,
     # so it lives here; which affiliations count as a top lab is
@@ -392,6 +412,7 @@ class Seeds(BaseModel):
             + [("stealth_intent", q) for q in self.searches_stealth_intent]
             + [("hiring", q) for q in self.searches_hiring]
             + [("launch", q) for q in self.searches_launch]
+            + [("growth", q) for q in self.searches_growth]
             + [("search", q) for q in self.searches]
         )
 
@@ -459,7 +480,8 @@ class Settings(BaseSettings):
     # small web-search call plus the same research `scout add` runs, inside
     # the daily envelope — the cap keeps a busy news day from spending
     # tomorrow's classification budget on today's coverage.
-    scan_resolve_per_day: int = 3
+    # One slot each for RSS, HN, seed-sized and growth-sized Form Ds.
+    scan_resolve_per_day: int = 4
 
     # GitHub discovery (optional; unauthenticated works at lower rate limits)
     github_token: str | None = None
@@ -472,10 +494,16 @@ class Settings(BaseSettings):
     # Filings above this total (sold, else offered) are not seed-stage and
     # are dropped before they can reach the resolver.
     sec_max_offering_usd: int = 15_000_000
+    # The same ceiling when the thesis also hunts growth rounds.
+    sec_growth_max_offering_usd: int = 250_000_000
     # YC directory (yc discovery source): how many of the most recent batches
     # to read each run. Two covers the current batch and the one just before
     # it — the companies still raising seed rounds.
     yc_batches: int = 2
+    # Growth track: how many batches before those to read for the companies
+    # YC itself lists as growth stage, and how many new ones to take per run.
+    yc_growth_batches: int = 16
+    yc_growth_per_run: int = 10
     # Top leads per run whose funding Scout looks up before showing them, and
     # how long an answer stands. Each lookup is one small web-search call,
     # inside DAILY_SPEND_CAP_USD. 0 = off.

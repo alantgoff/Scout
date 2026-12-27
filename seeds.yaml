@@ -30,6 +30,12 @@ searches_launch:
 - '"excited to share" "trained on" proprietary min_faves:20'
 - '"introducing" AI agent vertical OR domain min_faves:30'
 - '"now live" autonomous agent enterprise min_faves:20'
+searches_growth:
+- '"Series A" raised "AI" agents OR infrastructure min_faves:30'
+- '"Series B" raised "AI" model OR platform min_faves:30'
+- '"our Series B" OR "our Series C" AI min_faves:20'
+- '"led by" "Series B" proprietary OR foundation model min_faves:30'
+- '"ARR" AI agents enterprise "customers" announcing min_faves:50'
 bio_searches:
 - ex-openai building
 - ex-anthropic stealth

@@ -149,7 +149,7 @@ def test_scaling_stage_drops_bio_graph() -> None:
 
     thesis = Thesis(target_stages=["scaling"])
     assert thesis.bio_graph_active is False
-    assert thesis.active_search_categories == {"launch", "search"}
+    assert thesis.active_search_categories == {"launch", "growth", "search"}
 
 
 def test_all_searches_includes_launch_category() -> None:

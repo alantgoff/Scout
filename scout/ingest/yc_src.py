@@ -35,6 +35,7 @@ from scout.ingest.base import DiscoverySource
 from scout.models import Account, UnlinkedLead
 from scout.signals.heuristics import relevance
 from scout.store import Store
+from scout.tracks import YC_GROWTH_NOTE
 from scout.web import company_domain, domain_slug, normalize_site_url
 
 _console = Console()
@@ -136,7 +137,10 @@ def parse_companies(
         if grade <= 0:
             continue
         one_liner = " ".join(str(record.get("one_liner") or "").split())
-        bio = (f"{one_liner} — YC {batch}" if one_liner else f"YC {batch}").strip(" —")[:280]
+        member = f"YC {batch}"
+        if str(record.get("stage") or "").strip().lower() == "growth":
+            member += f", {YC_GROWTH_NOTE}"
+        bio = f"{one_liner[:200]} — {member}" if one_liner else member
         yc_url = str(record.get("url") or "").strip()
         website = str(record.get("website") or "").strip()
         domain = company_domain(website, "ycombinator.com") if website else None
@@ -202,7 +206,11 @@ class YCSource(DiscoverySource):
             headers={"User-Agent": _UA},
         ) as client:
             meta = await self._get_json(client, f"{_BASE}/meta.json")
-            names = parse_batches(meta)[:max(self.settings.yc_batches, 0)]
+            batches = parse_batches(meta)
+            newest = max(self.settings.yc_batches, 0)
+            names = batches[:newest]
+            older = (batches[newest:newest + max(self.settings.yc_growth_batches, 0)]
+                     if "growth" in thesis.tracks and self.settings.yc_growth_per_run > 0 else [])
             if not names:
                 _console.print("[yellow]yc: no batches found in meta.json — "
                                "nothing read.[/]")
@@ -223,6 +231,14 @@ class YCSource(DiscoverySource):
                     wanted = set(missing)
                     records.extend(r for r in everything
                                    if isinstance(r, dict) and str(r.get("batch") or "") in wanted)
+            # Growth track: older batches, only what YC itself calls growth.
+            grown: list[dict[str, Any]] = []
+            for data in await asyncio.gather(*(
+                self._get_json(client, f"{_BASE}/batches/{batch_slug(name)}.json")
+                for name in older
+            )):
+                grown.extend(r for r in data or [] if isinstance(r, dict)
+                             and str(r.get("stage") or "").strip().lower() == "growth")
         await asyncio.sleep(0)
         accounts, unlinked = parse_companies(records, thesis=thesis, now=now, batches=set(names))
         # New companies only, best first, a bounded number per run: the rest of
@@ -234,6 +250,15 @@ class YCSource(DiscoverySource):
         accounts = accounts[: self.settings.yc_max_per_run]
         if waiting:
             _console.print(f"[dim]yc: {waiting} more on-thesis companies queued for later runs.[/dim]")
+        # Those without a site would need a paid lookup each, so they are left.
+        bigger, _ = parse_companies(grown, thesis=thesis, now=now, batches=set(older))
+        have = {a.handle.lower() for a in accounts}
+        bigger = [a for a in bigger if a.handle.lower() not in scored
+                  and a.handle.lower() not in have][: self.settings.yc_growth_per_run]
+        if older:
+            _console.print(f"[dim]yc: {len(bigger)} growth-stage companies from "
+                           f"{len(older)} older batches.[/dim]")
+        accounts = accounts + bigger
         self.store.upsert_accounts(accounts)
         _console.print(
             f"[dim]yc: {len(accounts)} companies bridged, {len(unlinked)} unlinked "

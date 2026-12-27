@@ -16,12 +16,15 @@ Pure: no I/O, no network. Covered by unit tests.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
+
 from pydantic import BaseModel, Field
 
 from scout import rubric as rubric_mod
 from scout.config import Thesis
-from scout.models import Lead, LLMVerdict
-from scout.window import entry_window
+from scout.models import Lead, LedgerEntry, LLMVerdict
+from scout.tracks import GROWTH_ROUNDS, track_of
+from scout.window import lead_window
 
 
 class CriterionScore(BaseModel):
@@ -174,6 +177,8 @@ INDEPENDENT_SIGNALS = frozenset({
 STEALTH_EVIDENCE_SIGNALS = ("lab_departure", "smart_money_convergence",
                             "source_corroboration")
 STEALTH_STAGES = ("idea", "stealth")
+# Most a growth-track blend leaves on signal momentum; the rest goes to quality.
+GROWTH_SIGNAL_WEIGHT = 0.05
 
 
 def score_components(lead: Lead, thesis: Thesis) -> dict:
@@ -229,9 +234,11 @@ def score_leads(leads: list[Lead], thesis: Thesis) -> list[Lead]:
                               INDEPENDENT_SIGNALS pass through unscaled
       × 0.2                   when the verdict says not-a-founder
       × stage multiplier      when the verdict's stage is off-target
-      × entry window          already raised a later round, no longer
-                              independent, or a widely followed company
-                              account (scout/window.py)
+      × entry window          by track (scout/window.py). Early: already
+                              raised a later round, or a widely followed
+                              company account. Growth: past Series C, or
+                              only just raised. Both: no longer independent
+    A growth-track lead blends with signals at GROWTH_SIGNAL_WEIGHT at most.
       × value-add multiplier  (1-w) + w × value_add_fit — off by default
       × ungrounded multiplier when the product claim never traced to
                               evidence (audit "unverifiable", or unaudited
@@ -249,6 +256,35 @@ def score_leads(leads: list[Lead], thesis: Thesis) -> list[Lead]:
     for i, lead in enumerate(ranked, start=1):
         lead.rank = i
     return ranked
+
+
+def rescore_stale(leads: Iterable[Lead], thesis: Thesis, stale: Collection[str]) -> list[Lead]:
+    """`leads` with every stale one rescored under today's rules, ranked.
+    A stored score can predate today's weights and tracks, and the arithmetic
+    on the verdict already on file is free, so a view never has to mix the two
+    scales. (A new verdict costs a Claude call; that stays the investor's to
+    ask for.) Changed leads are copies, never the originals. `stale` is
+    store.stale_handles: leads another thesis scored stay as they are."""
+    out = []
+    for lead in leads:
+        if lead.account.handle.lower() in stale and lead.llm:
+            score = round(score_breakdown(lead, thesis)[-1][1], 1)
+            lead = lead.model_copy(update={"score": score})
+        out.append(lead)
+    return sorted(out, key=lambda x: -x.score)
+
+
+def rescore_stale_entries(entries: Iterable[LedgerEntry], thesis: Thesis,
+                           stale: Collection[str]) -> list[LedgerEntry]:
+    """rescore_stale over ledger entries. A rescored entry drops prev_score:
+    the change in rules is not a move by the company."""
+    out = []
+    for entry in entries:
+        [lead] = rescore_stale([entry.lead], thesis, stale)
+        if lead is not entry.lead:
+            entry = entry.model_copy(update={"lead": lead, "prev_score": None})
+        out.append(entry)
+    return sorted(out, key=lambda e: -e.lead.score)
 
 
 def apply_override(lead: Lead, override: dict | None, thesis: Thesis) -> bool:
@@ -345,10 +381,18 @@ def score_breakdown(
         steps.append((f"thesis fit: 100 × {verdict.thesis_fit:.2f}", parts["fit"]))
 
     # The blend — weighted mean over the components this lead actually has.
+    track = track_of(lead, thesis)
+    weight_q, weight_s = params.score_weight_quality, params.score_weight_signals
+    if track == "growth":
+        # The signals describe a PERSON starting something. A company raising
+        # its B has none of them and is not worse for it, so what it has built
+        # carries that weight instead.
+        kept = min(weight_s, GROWTH_SIGNAL_WEIGHT)
+        weight_q, weight_s = weight_q + weight_s - kept, kept
     weighted = [
-        (params.score_weight_quality, parts["quality"], "Q"),
+        (weight_q, parts["quality"], "Q"),
         (params.score_weight_fit, parts["fit"], "F"),
-        (params.score_weight_signals, parts["signals"], "S"),
+        (weight_s, parts["signals"], "S"),
     ]
     present = [(w, value, tag) for w, value, tag in weighted if value is not None]
     wsum = sum(w for w, _v, _t in present)
@@ -364,7 +408,7 @@ def score_breakdown(
         steps.append(("blend weights all 0 — signals only", score))
     else:
         score = sum(w * v for w, v, _t in present) / wsum
-        independent_part = (params.score_weight_signals * independent / wsum
+        independent_part = (weight_s * independent / wsum
                             if parts["signals"] is not None else 0.0)
         terms = " + ".join(f"{w:g}×{tag} {v:.0f}" for w, v, tag in present)
         steps.append((f"blend: ({terms}) / {wsum:g}", score))
@@ -386,24 +430,25 @@ def score_breakdown(
     if (
         verdict.stage
         and thesis.target_stages
-        and verdict.stage not in thesis.target_stages
+        and verdict.stage not in thesis.hunted_stages
+        # A Series A company that Claude calls "launched" is still growth.
+        and not (track == "growth" and verdict.stage == "launched"
+                 and verdict.funding_stage in GROWTH_ROUNDS)
     ):
         multiplier = params.stage_mismatch_multiplier
         score *= multiplier
         steps.append(
             (
                 f"× {multiplier:g} (stage '{verdict.stage}' outside "
-                f"target {', '.join(thesis.target_stages)})",
+                f"target {', '.join(thesis.hunted_stages)})",
                 score,
             )
         )
-    # A thesis that targets scaling companies is not looking for early ones.
-    if "scaling" not in thesis.target_stages or len(thesis.target_stages) == 4:
-        window = entry_window(lead, params)
-        if window.multiplier < 1.0:
-            score *= window.multiplier
-            steps.append((f"× {window.multiplier:.2f} entry window "
-                          f"({'; '.join(window.reasons)})", score))
+    window = lead_window(lead, thesis)
+    if window.multiplier < 1.0:
+        score *= window.multiplier
+        steps.append((f"× {window.multiplier:.2f} entry window, {track} stage "
+                      f"({'; '.join(window.reasons)})", score))
     # Value-add fit only enters the math when opted into (weight > 0) —
     # at the default 0 it stays a purely informational dimension.
     if verdict.value_add_fit is not None and params.value_add_weight > 0:

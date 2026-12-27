@@ -172,6 +172,15 @@ well-built off-thesis company can't outrank an on-thesis one), then pass
 through multipliers for classifier confidence, evidence grounding, and stage
 match, and by the **entry window**: a company that already announced a Series A
 or later, was acquired, or has a widely followed company account ranks lower.
+That is the **early track** (pre-seed and seed). The **growth track** (Series B
+and C) has its own rules: being known or already funded costs nothing, founder
+signals barely count, and quality counts for more. A company ranks lower there
+if it is past Series C or raised in the last six months. A company is in growth
+when its last announced round is a Series A or later, or when it is scaling with
+no round on file. The two are listed separately everywhere: `scout early`,
+`scout growth`, and the feed's Early and Growth views. Choose which to run with
+`tracks` in `thesis.yaml` or under Thesis → Tune → Targeting.
+
 Before the ranking is final, Scout searches for rounds the top leads have
 already announced (up to 8 per run, within the daily cap). An unknown round is
 never penalised. A second adversarial pass audits the top verdicts against their own

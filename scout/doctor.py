@@ -135,7 +135,8 @@ def config_checks(settings: Settings, thesis: Thesis | None, seeds: Seeds,
     sources = sorted(thesis.active_discovery_sources)
     add(Check(area="Thesis & seeds", name="Thesis", status="ok",
               detail=f"{thesis.name or thesis.id or 'unnamed'} · stages "
-                     f"{', '.join(thesis.target_stages) or '—'} · free sources "
+                     f"{', '.join(thesis.hunted_stages) or '—'} · tracks "
+                     f"{', '.join(thesis.tracks)} · free sources "
                      f"{', '.join(sources) or 'none'}"))
     if not sources and settings.tw_cookies is None:
         add(Check(area="Thesis & seeds", name="Discovery", status="fail",

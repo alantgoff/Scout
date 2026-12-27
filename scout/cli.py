@@ -58,6 +58,7 @@ from scout.models import (
     UnlinkedLead,
 )
 from scout.score import score_breakdown, score_leads
+from scout.tracks import growth_hint, take_per_track
 from scout.signals.heuristics import (
     employer_left,
     intent_appeared,
@@ -514,6 +515,15 @@ def _rank_candidates(
         key=pre_score,
     )
     ordered = with_signals + search_signalless
+    if "growth" in thesis.tracks:
+        # Every signal above describes a founder starting out, so a company
+        # found by a growth query always lost its place. A quarter of the
+        # slots is theirs, when there are enough of them.
+        reserved = [x for x in ordered if growth_hint(x.account)][: cap // 4]
+        held = {id(x) for x in reserved}
+        rest = [x for x in ordered if id(x) not in held][: max(cap - len(reserved), 0)]
+        kept = held | {id(x) for x in rest}
+        return [x for x in ordered if id(x) in kept], max(len(ordered) - cap, 0)
     return ordered[:cap], max(len(ordered) - cap, 0)
 
 
@@ -573,7 +583,7 @@ def _verification_pass(
     if settings.verify_top_n <= 0:
         return
     ranked = [x for x in score_leads(list(leads), thesis) if x.llm is not None]
-    top = ranked[: settings.verify_top_n]
+    top = take_per_track(ranked, settings.verify_top_n, thesis)
     if not top:
         return
     tweets_lower = {h.lower(): t for h, t in tweets_by_handle.items()}
@@ -637,11 +647,11 @@ def _funding_pass(
     leads = score_leads(leads, thesis)
     if not settings.anthropic_api_key or settings.funding_check_top_n <= 0:
         return leads
-    todo = [
+    todo = take_per_track([
         x for x in leads
         if x.llm and x.llm.is_founder and x.llm.company_name
         and x.llm.funding_stage in (None, "unknown") and not x.llm.funding_checked_at
-    ][: settings.funding_check_top_n]
+    ], settings.funding_check_top_n, thesis)
     if not todo:
         return leads
     console.print(f"Checking [bold]{len(todo)}[/bold] top leads for rounds already announced...")
@@ -812,7 +822,7 @@ def _run_pipeline(
 ) -> None:
     console.print(f"Thesis: [bold]{_thesis_banner(thesis, seeds, store)}[/bold]")
     console.print(
-        f"Targeting stages: [bold]{', '.join(thesis.target_stages)}[/bold] → "
+        f"Targeting stages: [bold]{', '.join(thesis.hunted_stages)}[/bold] (tracks: {', '.join(thesis.tracks)}) → "
         f"queries: {', '.join(sorted(thesis.active_search_categories))}"
         + (
             f" · discovery: {', '.join(sorted(thesis.active_discovery_sources))}"
@@ -1040,7 +1050,7 @@ def _run_pipeline(
     csv_path = write_csv(leads, settings.out_dir, thesis)
     md_path = write_markdown(leads, thesis, settings.out_dir)
 
-    print_top_table(leads)
+    print_top_table(leads, thesis=thesis)
     console.print(f"Saved [bold]{len(leads)}[/bold] leads (run {run_id}).")
     console.print(f"CSV:    [bold]{csv_path}[/bold]")
     console.print(f"Report: [bold]{md_path}[/bold]")
@@ -1295,7 +1305,7 @@ def reclassify(
         _rebuild_graph(store)
         csv_path = write_csv(leads, settings.out_dir, thesis)
         md_path = write_markdown(leads, thesis, settings.out_dir)
-        print_top_table(leads)
+        print_top_table(leads, thesis=thesis)
         console.print(f"Saved [bold]{len(leads)}[/bold] reclassified leads (run {run_id}).")
         console.print(f"CSV:    [bold]{csv_path}[/bold]")
         console.print(f"Report: [bold]{md_path}[/bold]")
@@ -3195,9 +3205,10 @@ def early(
         Path, typer.Option("--thesis", help="Path to thesis.yaml.")
     ] = Path("thesis.yaml"),
 ) -> None:
-    """Who to meet before anyone else: startups ranked by how early they are
-    and how much has just changed around them, not by how proven they look.
-    Reads what is already stored; costs nothing."""
+    """Pre-seed and seed: who to meet before anyone else, ranked by how early
+    they are and how much has just changed around them, not by how proven they
+    look. `scout growth` is the Series B and C list. Reads what is already
+    stored; costs nothing."""
     from scout.window import early_call
 
     store = _open_store(Settings())
@@ -3220,6 +3231,55 @@ def early(
     for call, lead in ranked[:limit]:
         table.add_row(f"{call.score:.0f}", f"{display_name(lead)}\n[dim]@{lead.account.handle}[/dim]",
                       " · ".join(call.reasons))
+    console.print(table)
+
+
+@app.command()
+def growth(
+    limit: Annotated[int, typer.Option("--limit", help="How many to show.")] = 20,
+    thesis_path: Annotated[
+        Path, typer.Option("--thesis", help="Path to thesis.yaml.")
+    ] = Path("thesis.yaml"),
+) -> None:
+    """Series B and C candidates: companies whose last round was an A or B, or
+    that are scaling with no round on file, ranked by what they have built and
+    thesis fit. Reads what is already stored; costs nothing."""
+    from scout.score import company_quality
+    from scout.tracks import track_of
+    from scout.window import growth_window, round_line
+
+    store = _open_store(Settings())
+    thesis = _resolve_thesis_or_exit(store, thesis_path, "")
+    if "growth" not in thesis.tracks:
+        console.print("[yellow]This thesis has the growth track off[/yellow] — add "
+                      "\"growth\" to `tracks` in thesis.yaml.")
+        return
+    passed = {h.lower() for h, row in store.all_pipeline().items()
+              if row.get("status") == "passed"}
+    # Rescored in memory, so rows stored under older rules rank correctly too.
+    ranked = [
+        x for x in score_leads([e.lead for e in store.load_lead_ledger()], thesis)
+        if x.llm and x.llm.is_founder and track_of(x, thesis) == "growth"
+        and x.account.handle.lower() not in passed
+    ]
+    if not ranked:
+        console.print("[dim]No growth-stage companies yet — run `scout run` first.[/dim]")
+        return
+    table = Table(title=f"Growth stage: top {min(limit, len(ranked))} of {len(ranked)}")
+    table.add_column("Score", justify="right")
+    table.add_column("Startup", style="bold")
+    table.add_column("Last round")
+    table.add_column("Why")
+    for lead in ranked[:limit]:
+        why = []
+        if (quality := company_quality(lead.llm, thesis)) is not None:
+            why.append(f"quality {quality:.0f}")
+        if lead.llm.thesis_fit is not None:
+            why.append(f"fit {lead.llm.thesis_fit:.0%}")
+        why += growth_window(lead).reasons
+        table.add_row(f"{lead.score:.0f}",
+                      f"{display_name(lead)}\n[dim]@{lead.account.handle}[/dim]",
+                      round_line(lead), " · ".join(why))
     console.print(table)
 
 
@@ -3421,7 +3481,7 @@ def source_preview(
         )
         chosen |= thesis.active_discovery_sources
         console.print(
-            f"Targeting stages: [bold]{', '.join(thesis.target_stages)}[/bold] → "
+            f"Targeting stages: [bold]{', '.join(thesis.hunted_stages)}[/bold] (tracks: {', '.join(thesis.tracks)}) → "
             f"strategies: {', '.join(sorted(chosen))}"
         )
     else:
@@ -3676,7 +3736,7 @@ def verify(
         _record_run(store, run_id, "xapi", thesis, _load_seeds_or_default())
         csv_path = write_csv(fresh_leads, settings.out_dir, thesis)
         md_path = write_markdown(fresh_leads, thesis, settings.out_dir)
-        print_top_table(fresh_leads)
+        print_top_table(fresh_leads, thesis=thesis)
         console.print(f"Verified [bold]{len(fresh_leads)}[/bold] leads (run {run_id}).")
         console.print(f"CSV: [bold]{csv_path}[/bold]  Report: [bold]{md_path}[/bold]")
         _print_budget_line(store, settings)
@@ -3758,6 +3818,7 @@ def strategy(
         ("searches_stealth_intent", "\n".join(proposal.searches_stealth_intent)),
         ("searches_hiring", "\n".join(proposal.searches_hiring)),
         ("searches_launch", "\n".join(proposal.searches_launch)),
+        ("searches_growth", "\n".join(proposal.searches_growth)),
         ("bio_searches", ", ".join(proposal.bio_searches)),
         ("github_topics", ", ".join(proposal.github_topics)),
         ("watchlist", ", ".join(
@@ -4132,7 +4193,7 @@ def demo(
     csv_path = write_csv(leads, settings.out_dir, thesis)
     md_path = write_markdown(leads, thesis, settings.out_dir)
 
-    print_top_table(leads)
+    print_top_table(leads, thesis=thesis)
     console.print(f"\nSaved [bold]{len(leads)}[/bold] demo leads — view them on the UI's Startups page.")
     console.print(f"CSV:    [bold]{csv_path}[/bold]")
     console.print(f"Report: [bold]{md_path}[/bold]")

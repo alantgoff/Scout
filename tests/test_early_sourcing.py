@@ -255,7 +255,8 @@ def test_funding_pass_corrects_ranks_and_remembers(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(cli, "check_funding", fake)
     leads = [_founder("raised"), _founder("quiet"), _founder("failed"),
              _founder("known", funding_stage="seed", funding_evidence="site")]
-    ranked = cli._funding_pass(leads, THESIS, settings, store)
+    early = THESIS.model_copy(update={"tracks": ["early"]})
+    ranked = cli._funding_pass(leads, early, settings, store)
 
     assert "known" not in asked
     assert ranked[-1].account.handle == "raised"

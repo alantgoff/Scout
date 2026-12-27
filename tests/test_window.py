@@ -17,6 +17,10 @@ def thesis(**kw) -> Thesis:
     return Thesis(weights=WEIGHTS, target_stages=["stealth", "launched"], **kw)
 
 
+def early_only(**kw) -> Thesis:
+    return thesis(tracks=["early"], **kw)
+
+
 def lead(handle="acme", *, followers=0, signals=(), **verdict) -> Lead:
     base = dict(handle=handle, is_founder=True, account_type="founder", stage="launched",
                 thesis_fit=0.8, confidence=0.9, grounding="website", product_summary="x")
@@ -51,12 +55,6 @@ def test_a_famous_company_no_longer_outranks_an_unknown_one() -> None:
     assert any("177,000 followers" in label for label, _ in score_breakdown(famous, thesis()))
 
 
-def test_a_thesis_for_scaling_companies_has_no_window() -> None:
-    late = lead(stage="scaling", funding_stage="series_c_plus", funding_evidence="press")
-    steps = score_breakdown(late, Thesis(weights=WEIGHTS, target_stages=["scaling"]))
-    assert not any("entry window" in label for label, _ in steps)
-
-
 def test_two_strong_signals_fill_the_signal_component() -> None:
     fired = [Signal(name="smart_money_convergence", value=1.0),
              Signal(name="bio_intent", value=1.0), Signal(name="bio_change", value=1.0)]
@@ -68,7 +66,7 @@ def test_two_strong_signals_fill_the_signal_component() -> None:
 
 
 def test_early_ranks_change_over_polish() -> None:
-    t = thesis()
+    t = early_only()
     quiet = lead("quiet", stage="stealth", thesis_fit=0.3, confidence=0.3, grounding="none",
                  product_summary=None, signals=[
                      Signal(name="smart_money_convergence", value=1.0, detail="a, b"),

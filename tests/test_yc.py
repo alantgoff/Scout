@@ -120,7 +120,7 @@ def _run(tmp_path: Path, monkeypatch, client: _Client, batches: int = 2):
 
     monkeypatch.setattr(yc_src.httpx, "AsyncClient", lambda **kw: client)
     store = Store(tmp_path / "t.db")
-    source = YCSource(Settings(yc_batches=batches), store)
+    source = YCSource(Settings(yc_batches=batches, yc_growth_batches=0), store)
     return store, asyncio.run(source.discover(Seeds(), THESIS))
 
 
