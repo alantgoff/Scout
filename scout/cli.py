@@ -40,6 +40,7 @@ from scout.config import thesis_path as thesis_library_path
 import anthropic
 
 from scout import agents, web
+from scout.agents import check_funding
 from scout.companies import display_name
 from scout.export import print_top_table, write_csv, write_markdown
 from scout.ingest.base import DiscoverySource, SourceAdapter
@@ -58,8 +59,11 @@ from scout.models import (
 )
 from scout.score import score_breakdown, score_leads
 from scout.signals.heuristics import (
+    employer_left,
     intent_appeared,
+    relevance,
     run_heuristics,
+    target_orgs,
     verdict_disqualified,
 )
 from scout.signals.llm import classify, verify_leads
@@ -376,6 +380,7 @@ def _enrich_accounts(
     for account in accounts:
         previous_bio = store.record_bio(account.handle, account.bio)
         account.bio_changed = intent_appeared(previous_bio, account.bio, thesis)
+        account.left_employer = employer_left(previous_bio, account.bio, thesis)
         account.recent_followed_by = recent_map.get(
             account.handle.lstrip("@").lower(), []
         )
@@ -493,8 +498,11 @@ def _rank_candidates(
     any company website fires builder_evidence, so they rank as
     signal-bearing.)
     """
-    def pre_score(lead: Lead) -> float:
-        return -score_breakdown(lead, thesis)[0][1]
+    # Most candidates carry one minor signal and tie, so what the bio is
+    # about decides who gets the limited classification slots.
+    def pre_score(lead: Lead) -> tuple[float, float]:
+        about = f"{lead.account.name} {lead.account.bio}"
+        return -score_breakdown(lead, thesis)[0][1], -relevance(about, thesis)
 
     with_signals = sorted((x for x in leads if x.signals_hit), key=pre_score)
     # The paid adapter tags "search"; twscrape tags "search:<category>".
@@ -595,6 +603,72 @@ def _verification_pass(
             "verifying", f"{done}/{total} verdicts audited",
             done=done, total=total, unit="items"),
     )
+
+
+def _apply_funding(lead: Lead, check: dict) -> None:
+    """Lay one funding lookup over a verdict. Only ever fills an unknown: a
+    round the company states itself outranks what a search turned up."""
+    if lead.llm is None or lead.llm.funding_stage not in (None, "unknown"):
+        return
+    update: dict = {"funding_checked_at": check.get("checked_at")}
+    if check.get("stage"):
+        update |= {
+            "funding_stage": check["stage"], "funding_amount": check.get("amount"),
+            "funding_investors": check.get("investors") or [],
+            "funding_date": check.get("date"), "funding_evidence": check.get("source_url"),
+        }
+    # Through the validators, which model_copy would skip.
+    lead.llm = LLMVerdict.model_validate({**lead.llm.model_dump(), **update})
+
+
+def _funding_pass(
+    leads: list[Lead], thesis: Thesis, settings: Settings, store: Store,
+) -> list[Lead]:
+    """Score, look up the announced round of the top leads nobody has checked,
+    and score again. Returns the final ranking.
+
+    Not recorded as a backtest outcome: the lookup finds rounds announced
+    before Scout ever saw the company, which are misses, not catches.
+    """
+    known = store.funding_checks(settings.funding_check_ttl_days)
+    for lead in leads:
+        if check := known.get(lead.account.handle.lower()):
+            _apply_funding(lead, check)
+    leads = score_leads(leads, thesis)
+    if not settings.anthropic_api_key or settings.funding_check_top_n <= 0:
+        return leads
+    todo = [
+        x for x in leads
+        if x.llm and x.llm.is_founder and x.llm.company_name
+        and x.llm.funding_stage in (None, "unknown") and not x.llm.funding_checked_at
+    ][: settings.funding_check_top_n]
+    if not todo:
+        return leads
+    console.print(f"Checking [bold]{len(todo)}[/bold] top leads for rounds already announced...")
+    found = 0
+    for lead in todo:
+        if (settings.daily_spend_cap_usd > 0
+                and store.daily_budget_left_usd(settings.daily_spend_cap_usd) <= 0):
+            console.print("[yellow]Daily spend cap reached — remaining leads keep "
+                          "funding unchecked.[/yellow]")
+            break
+        verdict = lead.llm
+        domain = web.registrable_domain(verdict.company_url or lead.account.website) or ""
+        try:
+            result = check_funding(
+                verdict.company_name, domain,
+                verdict.product_summary or verdict.one_line_summary, settings, store=store)
+        except Exception as exc:  # noqa: BLE001 — a lookup must never sink the run
+            console.print(f"[yellow]Funding check failed for @{lead.account.handle} "
+                          f"({type(exc).__name__}) — left unchecked.[/yellow]")
+            continue
+        if result is None:
+            continue
+        store.record_funding_check(lead.account.handle, result)
+        _apply_funding(lead, {**result, "checked_at": datetime.now(timezone.utc).isoformat()})
+        found += bool(result.get("stage"))
+    console.print(f"[dim]{found} already announced a round.[/dim]")
+    return score_leads(leads, thesis)
 
 
 def _merge_accounts(*groups: list[Account]) -> list[Account]:
@@ -768,6 +842,8 @@ def _run_pipeline(
                         search_categories=thesis.active_search_categories,
                         recent_follow_days=settings.recent_follow_days,
                         time_budget_s=settings.sourcing_time_budget_s,
+                        talent_orgs=target_orgs(thesis),
+                        talent_limit=settings.talent_watch_per_run,
                     )
                 )
             elif source is Source.xapi:
@@ -810,6 +886,9 @@ def _run_pipeline(
     fresh = [
         a for a in accounts
         if (last := scored_at.get(a.handle.lower())) is None or last <= ttl_cutoff
+        # Someone who just changed their bio is news today, whatever the TTL
+        # says: skipping them for a week is how a lead goes cold.
+        or a.bio_changed or a.left_employer
     ]
     skipped = len(accounts) - len(fresh)
     if skipped:
@@ -937,7 +1016,7 @@ def _run_pipeline(
     _verification_pass(leads, tweets_by_handle, sites, thesis, settings, store)
 
     store.scan_update("scoring & saving")
-    leads = score_leads(leads, thesis)
+    leads = _funding_pass(leads, thesis, settings, store)
     if min_score > 0:
         before = len(leads)
         leads = [lead for lead in leads if lead.score >= min_score]
@@ -1205,7 +1284,7 @@ def reclassify(
             _verification_pass(leads, tweets_by_handle, sites, thesis, settings, store)
 
         store.scan_update("scoring & saving")
-        leads = score_leads(leads, thesis)
+        leads = _funding_pass(leads, thesis, settings, store)
         if not leads:
             console.print("[yellow]No leads survived — check disqualifiers.[/yellow]")
             ok = True
@@ -3107,6 +3186,94 @@ def yield_cmd() -> None:
             qt.add_row(q.query, q.category, str(q.surfaced), str(q.triaged),
                        "[red]dead[/red]" if q.dead else "")
         console.print(qt)
+
+
+@app.command()
+def early(
+    limit: Annotated[int, typer.Option("--limit", help="How many to show.")] = 20,
+    thesis_path: Annotated[
+        Path, typer.Option("--thesis", help="Path to thesis.yaml.")
+    ] = Path("thesis.yaml"),
+) -> None:
+    """Who to meet before anyone else: startups ranked by how early they are
+    and how much has just changed around them, not by how proven they look.
+    Reads what is already stored; costs nothing."""
+    from scout.window import early_call
+
+    store = _open_store(Settings())
+    thesis = _resolve_thesis_or_exit(store, thesis_path, "")
+    passed = {h.lower() for h, row in store.all_pipeline().items()
+              if row.get("status") == "passed"}
+    ranked = [
+        (call, entry.lead) for entry in store.load_lead_ledger()
+        if entry.lead.account.handle.lower() not in passed
+        and (call := early_call(entry.lead, thesis)) is not None and call.score > 0
+    ]
+    if not ranked:
+        console.print("[dim]No classified startups yet — run `scout run` first.[/dim]")
+        return
+    ranked.sort(key=lambda pair: (-pair[0].score, pair[1].account.handle))
+    table = Table(title=f"Earliest {min(limit, len(ranked))} of {len(ranked)}")
+    table.add_column("Early", justify="right")
+    table.add_column("Startup", style="bold")
+    table.add_column("Why")
+    for call, lead in ranked[:limit]:
+        table.add_row(f"{call.score:.0f}", f"{display_name(lead)}\n[dim]@{lead.account.handle}[/dim]",
+                      " · ".join(call.reasons))
+    console.print(table)
+
+
+@app.command()
+def forward(
+    horizon: Annotated[
+        int, typer.Option(help="Days after first sight a raise must land within "
+                               "to count as a catch (90, 180 or 365 are typical).")
+    ] = 180,
+    threshold: Annotated[
+        float, typer.Option(help="Score that counts as 'flagged' for precision "
+                                 "and recall.")
+    ] = 60.0,
+    all_sources: Annotated[
+        bool, typer.Option("--all-sources", help="Count rounds the tracked refresh "
+                           "detected as well as SEC Form Ds. Inflated: the refresh "
+                           "only re-researches startups you already triaged.")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the full report as JSON.")
+    ] = False,
+) -> None:
+    """Did Scout catch them at the time? The forward scorecard.
+
+    Each startup is frozen at its FIRST score — the one Scout gave it under
+    that day's thesis — and checked against the raises recorded since (SEC
+    Form D first-sale dates; with --all-sources, refresh-detected rounds
+    too). Only startups first seen at least --horizon days ago count as hits
+    or misses, and the rates are withheld until there are enough of both.
+    The backtest (`scout hindsight`) asks what today's thesis would have
+    ranked; this asks what Scout actually ranked, back then.
+    """
+    from rich.markdown import Markdown
+
+    from scout.forward import build_forward, inputs_from_store, render_markdown
+
+    try:
+        settings = Settings()
+        store = _open_store(settings)
+        sightings, raises = inputs_from_store(store)
+        if not sightings:
+            console.print("[dim]No startups sighted yet — run `scout run` first.[/dim]")
+            return
+        report = build_forward(
+            sightings, raises, horizon_days=horizon, threshold=threshold,
+            sources=("form_d", "detected") if all_sources else ("form_d",),
+        )
+    except Exception as exc:  # a clean message, never a traceback
+        console.print(f"[red]Forward scorecard failed:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    if as_json:
+        print(report.model_dump_json(indent=2))
+        return
+    console.print(Markdown(render_markdown(report)))
 
 
 @app.command()

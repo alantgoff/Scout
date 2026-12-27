@@ -33,7 +33,7 @@ from rich.console import Console
 from scout.config import Seeds, Settings, Thesis
 from scout.ingest.base import DiscoverySource
 from scout.models import Account, UnlinkedLead
-from scout.signals.heuristics import matches_any
+from scout.signals.heuristics import relevance
 from scout.store import Store
 from scout.web import company_domain, domain_slug, normalize_site_url
 
@@ -112,19 +112,19 @@ def parse_companies(
 ) -> tuple[list[Account], list[UnlinkedLead]]:
     """(pure, tested) Directory records → domain-keyed Accounts / UnlinkedLeads.
 
-    Off-thesis companies are dropped here (heuristics.matches_any over the
-    one-liner, description, tags and industries) so a 250-company batch
-    does not spend classification budget on the sectors the thesis
-    excludes; no thesis terms configured means everything passes and the
-    classifier judges. Acquired / public / inactive companies are not
+    Graded, not gated (heuristics.relevance over the one-liner,
+    description, tags and industries): companies come back most relevant
+    first and only zero-relevance ones are dropped. The caller caps how many
+    a run takes, so a batch is worked through best-first over a few days. An
+    exact-phrase gate used to sit here and dropped ProcIndex and
+    RunAnywhere, both of which the user went on to triage. Acquired / public / inactive companies are not
     seed-stage investments and are skipped outright.
     """
-    terms = [*thesis.keywords, *thesis.sectors]
+    graded = [(relevance(_text_of(r), thesis), r) for r in records if isinstance(r, dict)]
+    graded.sort(key=lambda pair: -pair[0])  # stable: directory order within a grade
     accounts: dict[str, Account] = {}
     unlinked: list[UnlinkedLead] = []
-    for record in records:
-        if not isinstance(record, dict):
-            continue
+    for grade, record in graded:
         name = " ".join(str(record.get("name") or "").split())
         if not name:
             continue
@@ -133,7 +133,7 @@ def parse_companies(
             continue
         if str(record.get("status") or "").strip().lower() in _DONE_STATUSES:
             continue
-        if terms and not matches_any(_text_of(record), terms):
+        if grade <= 0:
             continue
         one_liner = " ".join(str(record.get("one_liner") or "").split())
         bio = (f"{one_liner} — YC {batch}" if one_liner else f"YC {batch}").strip(" —")[:280]
@@ -225,6 +225,15 @@ class YCSource(DiscoverySource):
                                    if isinstance(r, dict) and str(r.get("batch") or "") in wanted)
         await asyncio.sleep(0)
         accounts, unlinked = parse_companies(records, thesis=thesis, now=now, batches=set(names))
+        # New companies only, best first, a bounded number per run: the rest of
+        # the batch is still there tomorrow, and the classifier's budget is
+        # shared with every other source.
+        scored = self.store.last_scored_map()
+        accounts = [a for a in accounts if a.handle.lower() not in scored]
+        waiting = max(len(accounts) - self.settings.yc_max_per_run, 0)
+        accounts = accounts[: self.settings.yc_max_per_run]
+        if waiting:
+            _console.print(f"[dim]yc: {waiting} more on-thesis companies queued for later runs.[/dim]")
         self.store.upsert_accounts(accounts)
         _console.print(
             f"[dim]yc: {len(accounts)} companies bridged, {len(unlinked)} unlinked "

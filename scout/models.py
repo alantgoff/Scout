@@ -61,6 +61,9 @@ class Account(BaseModel):
     # Enrichment fields set by the pipeline from store history, not by adapters:
     recent_followed_by: list[str] = Field(default_factory=list)  # watchers whose follow is new
     bio_changed: bool = False  # stealth/intent language newly appeared in bio
+    # Target employer this bio stopped claiming since the last snapshot
+    # ("openai"), set by cli._enrich_accounts. "" = no change seen.
+    left_employer: str = ""
     # "google deepmind → Sparse Labs" when this person's PUBLISHED affiliation
     # moved. Filled by cli._enrich_accounts from paper history, never by an
     # adapter (Account carries no store).
@@ -184,6 +187,11 @@ class LLMVerdict(BaseModel):
     funding_amount: str | None = None  # as announced, e.g. "$10M"
     funding_investors: list[str] = Field(default_factory=list)  # named leads
     funding_evidence: str | None = None  # where the round was stated
+    funding_date: str | None = None  # announcement date, ISO, when stated
+    # When Scout last LOOKED for an announced round (cli._funding_pass), ISO.
+    # "unknown" with this set means "searched, found none"; without it,
+    # "unknown" only means nobody has checked.
+    funding_checked_at: str | None = None
     sector: str | None = None
     subsector: str | None = None  # finer slice, e.g. "agent evals" under "ai infra"
     business_model: str | None = None  # "b2b saas" | "devtools" | "infra" | "consumer" | ...

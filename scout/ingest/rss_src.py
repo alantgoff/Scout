@@ -43,7 +43,7 @@ from scout.config import Seeds, Settings, Thesis
 from scout.ingest.arxiv_src import extract_x_handle
 from scout.ingest.base import DiscoverySource
 from scout.models import Account, UnlinkedLead
-from scout.signals.heuristics import matches_any
+from scout.signals.heuristics import relevance
 from scout.store import Store
 from scout.web import company_domain, domain_slug, normalize_site_url
 
@@ -56,6 +56,10 @@ _MAX_CONCURRENCY = 6
 # A polite, honest UA: feed publishers block unidentified bulk readers, and
 # an unattended daily reader should say what it is.
 _UA = "Mozilla/5.0 (compatible; scout/0.1; +startup research; feed reader)"
+# One distinctive thesis word is enough; "it mentions AI" is not, because a
+# funding feed is mostly AI companies (heuristics.relevance).
+_MIN_RELEVANCE = 0.5
+
 
 def _entry_text(entry: Any) -> str:
     """Everything readable in one entry, for keyword matching and handles."""
@@ -103,7 +107,6 @@ def parse_entries(
     """
     feed_host = (urlparse(feed_url).hostname or "").lower().removeprefix("www.")
     cutoff = now - timedelta(days=window_days)
-    terms = [*thesis.keywords, *thesis.sectors]
     accounts: list[Account] = []
     unlinked: list[UnlinkedLead] = []
 
@@ -116,7 +119,7 @@ def parse_entries(
             continue
         text = _entry_text(entry)
         # No thesis terms configured → take everything and let scoring judge.
-        if terms and not matches_any(text, terms):
+        if relevance(text, thesis) < _MIN_RELEVANCE:
             continue
 
         bio = f"{title} — via {feed_title}"[:280]

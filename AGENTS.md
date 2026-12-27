@@ -73,7 +73,7 @@ time.
 ## 2. Run it / test it — always via `./scout-cli` or `uv run`
 
 ```bash
-uv run pytest -q                 # ~770 tests, ~60s, no network (incl. AppTest UI smoke tests)
+uv run pytest -q                 # ~770 tests, ~30s, no network (incl. AppTest UI smoke tests)
 ./scout-cli demo                 # $0 offline end-to-end run on sample founders — best smoke test
 ./scout-cli source --strategy github,hn   # free live discovery, no scoring
 ./scout-cli ui                   # Streamlit workspace on :8501
@@ -297,6 +297,24 @@ scout/
                     rerun instead. Keying on mtime meant one triage click
                     re-parsed the whole database to record a status change;
                     triage is the highest-frequency action in the product.
+                    The workspace is st.cache_resource — SHARED by every
+                    session, never copied (cache_data's per-rerun unpickle
+                    cost more than the query at 600 startups and left ~100
+                    ms of garbage per click), so it is READ-ONLY: tuples,
+                    overridden leads copied before apply_override, rankings
+                    via sorted(). SCOUT_CACHE_GUARD=1 (on in every test via
+                    conftest) fingerprints it and raises on any mutation.
+                    Frequent clicks (row select, votes, triage moves) are
+                    on_click callbacks — button → st.rerun() ran the whole
+                    script twice per click. The cockpit (_render_cockpit:
+                    list + dossier) is an @st.fragment: a row tap, vote,
+                    comment, owner change or feed Longlist reruns only it
+                    (~20 ms server time at 600 startups). It re-reads the
+                    judgment state on entry (_refresh_judgment_state) and
+                    fires its own toasts; a write that changes what the page
+                    lists sets "_full_rerun" (rules: nav.triage_needs_
+                    full_rerun / vote_needs_full_rerun) and the whole page is
+                    redrawn instead.
                     Quick-find in the masthead is an on_change callback: an
                     exact name opens that startup, anything else searches
                     the feed (session_state["feed_q"]), via _route.
@@ -373,6 +391,14 @@ scout/
                     `scout resolve`; store.unresolved_leads interleaves
                     sources so a filing day cannot starve headlines. No
                     stage label is ever inferred from an amount.
+  window.py         Entry window, pure. entry_window(lead, params) is the
+                    multiplier score_breakdown applies for being LATE:
+                    announced round (signal_params.round_multipliers), no
+                    longer independent, a widely followed COMPANY account.
+                    Never a founder's own following, never an unknown round.
+                    early_call(lead, thesis) is the separate "meet them first"
+                    ranking (`scout early`, the feed's "Earliest" sort), with
+                    no confidence discount. Off for scaling-only theses.
   graph.py          The knowledge graph, pure: typed evidence-carrying
                     edges (investor/person/lab/watcher/company) derived from
                     fields the pipeline already sourced — funding_investors,
@@ -396,6 +422,16 @@ scout/
                     message shape tests without network; post_slack swallows
                     its own failures — a Slack outage must never break a
                     triage click.
+  forward.py        The forward scorecard — did Scout catch them AT THE
+                    TIME. Each company frozen at its first stored score
+                    (store.first_sightings), raises from matched Form Ds
+                    (first-sale date) and, opt-in, refresh-detected rounds;
+                    matured-only negatives, before-sight raises excluded,
+                    rates withheld below MIN_SAMPLES_PER_GROUP (see §11).
+                    Pure except inputs_from_store, the one read shared by
+                    `scout forward`, Thesis → Evidence → Forward (the
+                    default Evidence view) and the digest's "Scout first
+                    saw it N days earlier" note on raise alerts.
   hindsight.py      The backtest. Outcomes come from THREE sources:
                     hand-curated outcomes.yaml, the auto-captured rounds
                     `scout refresh` writes to store.outcomes the moment a
@@ -730,11 +766,11 @@ from store history, not by adapters — `recent_followed_by`, `bio_changed`,
 sighting that lands on an already-tracked handle — the first time a company
 found on X AND in a feed corroborates itself):
 
-| signal | fires on |
+| signal (`signals` = 100 × points / 45, capped) | fires on |
 |---|---|
 | bio_intent | thesis keyword in bio |
 | departure_signal | target_bios marker in bio (literal substring) |
-| bio_change | intent language *newly appeared* in bio vs prior snapshot |
+| bio_change | intent language *newly appeared* in bio vs prior snapshot, or the bio stopped naming a target employer (`left_employer`) |
 | smart_money_follow | watchlist follows this account (any age; saturates at 3) |
 | smart_money_convergence | watchlist follows that are NEW this window (2+ = full) |
 | launch_traction | recent launch-y tweet with engagement/followers > floor |
@@ -839,6 +875,32 @@ through the ledger so a triaged lead missing from the latest run never degrades.
 silently widen its input set to all-time).
 
 ---
+
+### Finding people early: what must keep working
+
+- **twscrape leg order.** `fetch_accounts` runs graph → talent watch → lists →
+  bio search → query bank, each early leg on a share of the clock. The query
+  bank used to go first and fill `max_accounts` alone, so in every live run the
+  follow graph, bio search and the hiring/launch queries never executed and the
+  smart-money signals read 0 for everyone. A silent leg looks identical to a
+  quiet market: check `accounts.sources` before concluding a signal is useless.
+- **Long watchlists rotate.** One run's graph share reads only part of a long
+  list, so `store.stalest_watchers_first` puts whoever was read longest ago
+  first. New follows are capped at `_GRAPH_ACCOUNT_SHARE` of the account cap,
+  taken by most new watchers and then smallest audience.
+- **Talent watch.** People search on the labs in `thesis.target_bios` (three
+  rotating queries a run) records bios of people who work there now; they are
+  NOT candidates. `talent_watch_per_run` of them are re-read per run, and one
+  whose bio stopped naming the lab becomes a candidate with
+  `Account.left_employer` set (fires `bio_change`, bypasses the TTL skip).
+- **Relevance is graded** (`heuristics.relevance`), not gated on an exact
+  phrase. YC ranks by it and takes `yc_max_per_run` unseen companies.
+- **Signals saturate** at `signal_params.signal_full_points` (45). Dividing by
+  every weight made the strongest event worth ~2 points of final score.
+- **Funding lookup** (`cli._funding_pass` → `agents.check_funding`, stored in
+  `funding_checks`). Runs after scoring on the top unchecked leads. Needs a
+  source URL and at least one real search. Deliberately NOT an outcome: it
+  finds rounds announced before Scout saw the company, which are misses.
 
 ## 7. Invariants you must not break
 
@@ -1184,7 +1246,7 @@ rather than engineering around them:
    raised. The supportable claim is "would today's thesis have ranked these
    highly given only past evidence", NOT "would Scout have caught them at
    the time". Only forward measurement against a frozen thesis settles the
-   second.
+   second — which is what `scout/forward.py` does (below).
 2. **Outcomes and controls are chosen by hand**, and memorable companies are
    the ones with loud public footprints. `evidence_symmetry` detects the
    worst version of this (comparing companies with GitHub orgs against
@@ -1192,6 +1254,30 @@ rather than engineering around them:
 
 `default_limitations()` renders all of this into every report. If you add a
 capability that could mislead, add its limitation there in the same commit.
+
+**The forward scorecard (`scout/forward.py`) has its own commitments**, for
+the same reason — a young, sparse outcome record is where confident wrong
+numbers come from:
+
+- **The frozen unit is the company at FIRST sight** (`store.first_sightings`),
+  not a run. A run is not a full ranking (TTL skips, `--min-score`), and a
+  rescore must never move what Scout "said at the time". demo- and manual-
+  runs are excluded: samples and hand-added companies are not catches.
+- **Only matured companies count as negatives** (first seen ≥ horizon ago).
+  A quiet company first seen last month is undecided, not a miss; its
+  fast-raising peers are listed as early hits but kept out of every rate.
+- **A raise dated at or before first sight is excluded**, never a hit.
+- **Form D is the primary source.** The refresh only re-researches triaged
+  companies and triage follows the score, so refresh-detected rounds inflate
+  the hit rate of high scorers (and carry detection, not round, dates). They
+  are opt-in (`--all-sources`), with that limitation attached.
+- **Raises join on handle**, never on `Outcome.key` name slugs ("Acme" and
+  "Acme Inc" are one company). Form D amendments are not new rounds.
+- **Withhold, don't caveat**: below `MIN_SAMPLES_PER_GROUP` raises or
+  non-raises the AUC, lift, precision/recall and median lead time are not
+  computed; the report says how many more are needed and the smallest AUC
+  the sample could detect. A zero top-fifth hit rate carries its rule-of-
+  three bound. Every rate is a floor — a raise counts only if recorded.
 
 ---
 
@@ -1243,6 +1329,36 @@ capability that could mislead, add its limitation there in the same commit.
 - **A button with `help=` renders inside a tooltip wrapper**, so a
   `.stButton>button` child selector silently stops styling it. The button CSS
   uses descendant selectors (`.stButton button`) for that reason.
+- **`st.cache_resource` is shared, not copied.** The workspace lives there
+  for speed, so any code that changes a cached `Lead`/`LedgerEntry`/edge
+  changes it for EVERY session. Copy first (`model_copy(deep=True)`), build
+  new lists (`sorted()`), and let `SCOUT_CACHE_GUARD` catch what you missed.
+  Key such caches on `store.db_path` too: tests run many databases in one
+  process.
+- **A click that writes should be a callback** (`on_click=`), not `if
+  st.button(...): write; st.rerun()` — the latter runs the script twice.
+  Callbacks run before the rerun with every widget's value already in
+  session state (read the stage/notes/reason widgets from there), and the
+  toast queue still works. A callback cannot call `st.rerun()` (it is a
+  no-op there).
+- **A fragment rerun runs with the GLOBALS OF THE FULL RUN that registered
+  it.** Module code does not re-execute, so `pipeline`, `votes_by_handle`
+  and friends still hold the state from before the click — and so does
+  every helper reading them. Re-read what the fragment draws on entry
+  (`global` assignments update that shared namespace) and fire queued
+  toasts there (the module-level toast pop doesn't run either).
+- **A fragment can't tell the page it's stale from a callback** (`st.rerun`
+  is a no-op in callbacks). Set a session flag in the callback; the
+  fragment body pops it and calls `st.rerun(scope="app")`, and module code
+  pops it on every full run so it never leaks. Never use
+  `st.rerun(scope="fragment")`: it raises in a full run — which is every
+  run AppTest makes.
+- **AppTest cannot exercise fragment reruns** — every `at.run()` is a full
+  run. Fragment consistency is verified in a browser (Playwright on a
+  seeded 600-startup DB: which clicks rerun only the cockpit, which escalate,
+  and that chips, tags, counts and toasts agree afterwards).
+- **`use_container_width` is deprecated** — use `width="stretch"` (buttons,
+  popovers, dataframes, editors all take `width` in 1.59).
 - **Turning a page block into a function changes scope:** names it assigned
   stop being module globals. Pass what another function reads as an argument
   (`_render_evidence_signals(report, evaluation, row)`), then run
@@ -1259,6 +1375,10 @@ capability that could mislead, add its limitation there in the same commit.
   value that isn't one of the widget's options before the script sees it.
   Route the way links do — `at.session_state["_route"] = {"page": "Shortlist"}`
   — or set the page and its view key (`"pipeline_stage"`, `"settings_view"`…).
+- AppTest builds a fresh `ScriptCache` per run (re-rewriting and
+  recompiling ui.py, ~260 ms each); conftest.py shares one, the way a server
+  does — that halved the suite. Timings from AppTest are only meaningful with
+  that patch.
 - AppTest can't select dataframe rows. The Database dossier test wraps
   `streamlit.dataframe` to report a selection — copy that, don't add
   test-only plumbing to the page.

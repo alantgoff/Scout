@@ -259,6 +259,17 @@ class SignalParams(BaseModel):
     # AND its grounding is none/bio. Grounded-in-evidence or audit-confirmed
     # leads are exempt.
     ungrounded_multiplier: float = 0.6
+    # Points (Σ value × weight) at which the signal component reaches 100.
+    # Dividing by the sum of EVERY weight meant a lead needed all eleven
+    # signals at once to score well: two investors newly following a founder,
+    # the strongest event here, moved the final score by about two points.
+    # 45 is two strong signals plus a minor one. 0 = divide by all weights.
+    signal_full_points: float = 45.0
+    # Score × this by announced round (scout/window.py). Unknown is never
+    # penalised. Set every value to 1.0 to turn this off.
+    round_multipliers: dict[str, float] = Field(default_factory=lambda: {
+        "seed": 0.85, "series_a": 0.5, "series_b": 0.2, "series_c_plus": 0.05,
+    })
 
 
 class Thesis(BaseModel):
@@ -465,6 +476,14 @@ class Settings(BaseSettings):
     # to read each run. Two covers the current batch and the one just before
     # it — the companies still raising seed rounds.
     yc_batches: int = 2
+    # Top leads per run whose funding Scout looks up before showing them, and
+    # how long an answer stands. Each lookup is one small web-search call,
+    # inside DAILY_SPEND_CAP_USD. 0 = off.
+    funding_check_top_n: int = 8
+    funding_check_ttl_days: int = 30
+    # Known lab people whose bio is re-read per X run (free, twscrape only).
+    talent_watch_per_run: int = 40
+    yc_max_per_run: int = 40  # new YC companies taken per run, most on-thesis first
 
     # Vercel (the phone app's other host). A token lets the worker deploy
     # headlessly (`scout publish --vercel`); interactive use needs only a
