@@ -1,0 +1,54 @@
+name: Mac app
+
+# Builds Scout.dmg and opens it on a real Mac. On main it is also published as
+# a release, so github.com/alantgoff/Scout/releases/latest/download/Scout.dmg
+# is always the current app.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: macos/build.sh
+      - name: Install from the disk image and open it
+        run: macos/smoke-test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Scout
+          path: |
+            dist/Scout.dmg
+            dist/*.png
+            dist/*.log
+
+  release:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Scout
+          path: dist
+      - run: >
+          gh release create "mac-${{ github.run_number }}" dist/Scout.dmg
+          --target "$GITHUB_SHA" --latest
+          --title "Scout for Mac (build ${{ github.run_number }})"
+          --notes-file "macos/Read me first.txt"
+        env:
+          GH_TOKEN: ${{ github.token }}
