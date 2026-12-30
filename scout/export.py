@@ -12,6 +12,7 @@ from rich.table import Table
 
 from scout.companies import startup_identity
 from scout.config import Thesis
+from scout.tracks import TRACK_LABELS, TRACK_ROUNDS, by_track
 from scout.models import Lead
 
 CSV_COLUMNS = [
@@ -374,8 +375,8 @@ def _lead_card_lines(lead: Lead, index: int, firm: str = "") -> list[str]:
 
 
 def write_markdown(leads: list[Lead], thesis: Thesis, out_dir: Path) -> Path:
-    """The one-pager: LAUNCHED STARTUPS first (the product), then the
-    pre-launch watch list (people expected to launch soon — completeness)."""
+    """The one-pager: launched early-stage startups, then growth-stage ones,
+    then the pre-launch watch list (people expected to launch soon)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"report_{_stamp()}.md"
     date = datetime.now().strftime("%Y-%m-%d")
@@ -385,16 +386,17 @@ def write_markdown(leads: list[Lead], thesis: Thesis, out_dir: Path) -> Path:
                 and lead.llm.stage in ("launched", "scaling")
                 and (lead.llm.account_type or "other") != "other")
 
-    launched = [x for x in leads if is_launched(x)][:20]
+    launched = by_track([x for x in leads if is_launched(x)], thesis)
     watch = [x for x in leads if not is_launched(x)][:10]
 
     lines = [f"# Scout — {thesis.thesis} — {date}", ""]
-    lines += [f"## Launched startups ({len(launched)})", ""]
-    if launched:
-        for i, lead in enumerate(launched, start=1):
+    for track, group in launched.items():
+        group = group[:20]
+        lines += [f"## {TRACK_LABELS[track]}: {TRACK_ROUNDS[track]} ({len(group)})", ""]
+        if not group:
+            lines += ["(none in this run)", ""]
+        for i, lead in enumerate(group, start=1):
             lines += _lead_card_lines(lead, i, thesis.firm_name)
-    else:
-        lines += ["(none in this run)", ""]
     if watch:
         lines += [f"## Pre-launch watch ({len(watch)}) — expected to launch or found soon", ""]
         for i, lead in enumerate(watch, start=1):
@@ -403,8 +405,20 @@ def write_markdown(leads: list[Lead], thesis: Thesis, out_dir: Path) -> Path:
     return path
 
 
-def print_top_table(leads: list[Lead], n: int = 10) -> None:
-    table = Table(title=f"Top {min(n, len(leads))} leads")
+def print_top_table(
+    leads: list[Lead], n: int = 10, *, thesis: Thesis | None = None,
+) -> None:
+    """The run's best leads; with a thesis, one table per investment track."""
+    groups = by_track(leads, thesis) if thesis is not None else {}
+    if len([g for g in groups.values() if g]) > 1:
+        for track, group in groups.items():
+            _print_table(group, n, f"{TRACK_LABELS[track]} ({TRACK_ROUNDS[track]})")
+        return
+    _print_table(leads, n, "")
+
+
+def _print_table(leads: list[Lead], n: int, label: str) -> None:
+    table = Table(title=f"{label + ': top' if label else 'Top'} {min(n, len(leads))} leads")
     table.add_column("Rank", justify="right")
     table.add_column("Handle", style="bold")
     table.add_column("Score", justify="right")

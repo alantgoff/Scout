@@ -151,6 +151,8 @@ from scout.score import (
     apply_override,
     company_quality,
     quality_score,
+    rescore_stale,
+    rescore_stale_entries,
     score_breakdown,
     score_components,
     scorecard_score,
@@ -177,6 +179,7 @@ SIGNAL_HELP = {
     "source_corroboration": "Independently surfaced by 2+ discovery strategies (search + GitHub + graph…)",
 }
 
+from scout.tracks import TRACK_LABELS, TRACK_ROUNDS, TRACKS, track_of  # noqa: E402
 from scout.window import early_call  # noqa: E402
 from scout.status import (  # noqa: E402 — vocabulary shared with non-UI writers
     FUNNEL_STAGES,
@@ -1415,14 +1418,15 @@ def _load_workspace(db_path: str, stamp: tuple, thesis_id: str, version: str):
     changing (a manual override) is copied first; rankings are new lists
     (sorted(), never .sort()). SCOUT_CACHE_GUARD enforces it in tests.
     """
-    leads = tuple(store.load_latest_leads())
+    stale = frozenset(store.stale_handles(thesis_id, version))
+    leads = tuple(rescore_stale(store.load_latest_leads(), thesis, stale))
     latest_is_demo = bool(leads) and all(x.account.source == "demo" for x in leads)
     # The ledger is the person-centric view: best-known state per handle
     # across ALL runs. It backs the "All runs" scope and — always — the
     # Pipeline and Memos pages, so a triaged lead never degrades just
     # because it missed the latest run.
-    ledger = tuple(store.load_lead_ledger(include_demo=latest_is_demo))
-    stale = frozenset(store.stale_handles(thesis_id, version))
+    ledger = tuple(rescore_stale_entries(
+        store.load_lead_ledger(include_demo=latest_is_demo), thesis, stale))
     # The knowledge graph, whole: one row per relationship, so the
     # Connections block on each dossier is pure-python lookups, not a query
     # per render.
@@ -3004,10 +3008,16 @@ def _render_startup_feed() -> None:
             # THE product split: real launched startups first; people the
             # system expects to launch soon are the completeness track.
             # "Show", not "Track": TRACK is also a memo verdict.
+            # Early and growth companies are scored by different rules
+            # (scout/tracks.py), so they are never ranked in one list here.
+            company_views = [t.title() for t in thesis.tracks]
             track = st.segmented_control(
-                "Show", ["Startups", "Pre-launch watch", "Everything"],
-                default="Startups", key="leads_track", persist_state="session",
-            ) or "Startups"
+                "Show", [*company_views, "Pre-launch watch", "Everything"],
+                default=company_views[0], key="leads_track", persist_state="session",
+                help="Early: pre-seed and seed. Growth: Series B and C, meaning the "
+                     "last round was an A or later, or the company is scaling with "
+                     "no round on file.",
+            ) or company_views[0]
             scope = st.segmented_control(
                 "Scope", ["Latest run", "All runs"], default="Latest run",
                 key="leads_time_scope", persist_state="session",
@@ -3055,6 +3065,8 @@ def _render_startup_feed() -> None:
                 store.ledger_stamp(), latest_is_demo, strategy_hash,
                 thesis_filter,
             )
+            if not strategy_hash:  # one exact version shows what it scored then
+                filtered = rescore_stale_entries(filtered, thesis, STALE_HANDLES)
             pairs = [(e.lead, e) for e in filtered]
         else:
             pairs = [(e.lead, e) for e in ledger]
@@ -3066,10 +3078,11 @@ def _render_startup_feed() -> None:
         def _in_track(lead: Lead) -> bool:
             verdict = lead.llm
             stage = verdict.stage if verdict else None
-            if track == "Startups":
+            if track in company_views:
                 # A real, launched company — reached via its founder or its own account.
                 return (stage in LAUNCHED
-                        and (verdict.account_type or "other") != "other")
+                        and (verdict.account_type or "other") != "other"
+                        and track_of(lead, thesis) == track.lower())
             if track == "Pre-launch watch":
                 if stage in PRELAUNCH:
                     return True
@@ -3227,7 +3240,7 @@ def _render_startup_feed() -> None:
             hidden_note = " · hidden: " + ", ".join(parts)
         if len(display) != len(shown):
             count_text = f"{len(display)} startups · {len(shown)} accounts of {len(pairs)}"
-        elif track == "Startups":
+        elif track in company_views:
             count_text = f"{len(display)} startups of {len(pairs)} accounts"
         else:
             count_text = f"{len(shown)} of {len(pairs)} accounts"
@@ -3247,10 +3260,10 @@ def _render_startup_feed() -> None:
             if visible_stale:
                 st.markdown(
                     f'<div class="notice"><b>{visible_stale} startup'
-                    f'{"s" if visible_stale != 1 else ""}</b> scored under an '
+                    f'{"s" if visible_stale != 1 else ""}</b> judged under an '
                     f'older version of {_e(thesis.name or "this thesis")}. '
-                    'Their numbers came from weights or a prompt that have '
-                    'since changed.</div>',
+                    'Scores here use today\'s weights, but Claude\'s read of '
+                    'each one predates the change.</div>',
                     unsafe_allow_html=True,
                 )
                 if st.button(f"Rescore {visible_stale} stale", key="rescore_stale"):
@@ -3305,8 +3318,8 @@ def _render_startup_feed() -> None:
 
         page = display[:limit]
         if not page:
-            if track == "Startups":
-                st.markdown('<div class="subtle">No launched startups in view yet — try the '
+            if track in company_views:
+                st.markdown(f'<div class="subtle">No {track.lower()}-stage startups in view yet — try the '
                             '<b>Pre-launch watch</b> track, widen the filters, or run scout.</div>',
                             unsafe_allow_html=True)
             elif scope == "Latest run" and ledger:
@@ -4302,7 +4315,8 @@ def _thesis_define() -> None:
                 for label, queries in [("Departures", proposal.searches_departure),
                                        ("Stealth intent", proposal.searches_stealth_intent),
                                        ("Hiring", proposal.searches_hiring),
-                                       ("Launches", proposal.searches_launch)]:
+                                       ("Launches", proposal.searches_launch),
+                                       ("Growth", proposal.searches_growth)]:
                     if queries:
                         st.markdown(f'<div class="subtle" style="margin-top:6px">{label}</div>',
                                     unsafe_allow_html=True)
@@ -4351,6 +4365,15 @@ def _thesis_tune() -> None:
                 if st.toggle(STAGE_LABEL[stage_key], value=stage_key in thesis.target_stages,
                              key=f"stage_{stage_key}"):
                     chosen_stages.append(stage_key)
+        st.markdown('<div class="subtle">Rounds you invest in. Each ranks separately, by its '
+                    'own rules; growth also turns on the scaling searches and sources.</div>',
+                    unsafe_allow_html=True)
+        chosen_tracks = []
+        for col, track_key in zip(st.columns(len(TRACKS)), TRACKS):
+            with col:
+                if st.toggle(f"{TRACK_LABELS[track_key]} ({TRACK_ROUNDS[track_key]})",
+                             value=track_key in thesis.tracks, key=f"track_{track_key}"):
+                    chosen_tracks.append(track_key)
         with st.form("targeting_form"):
             c1, c2 = st.columns(2)
             with c1:
@@ -4363,6 +4386,7 @@ def _thesis_tune() -> None:
             if st.form_submit_button("Save targeting", type="primary"):
                 _save_thesis(thesis.model_copy(update={
                     "target_stages": chosen_stages or list(STAGES),
+                    "tracks": chosen_tracks or list(TRACKS),
                     "keywords": _from_lines(keywords), "target_bios": _from_lines(target_bios),
                     "launch_phrases": _from_lines(launch_phrases), "sectors": _from_lines(sectors),
                     "disqualifiers": _from_lines(disqualifiers)}))
@@ -4407,6 +4431,7 @@ def _thesis_tune() -> None:
             with c2:
                 s_hiring = st.text_area("Founding-team hiring", _to_lines(seeds.searches_hiring), height=110)
                 bio_searches = st.text_area("Bio / people search", _to_lines(seeds.bio_searches), height=100)
+                s_growth = st.text_area("Growth stage", _to_lines(seeds.searches_growth), height=110)
                 s_legacy = st.text_area("Other searches", _to_lines(seeds.searches), height=70)
             if st.form_submit_button("Save queries", type="primary"):
                 save_seeds(seeds.model_copy(update={
@@ -4415,6 +4440,7 @@ def _thesis_tune() -> None:
                     "searches_stealth_intent": _from_lines(s_stealth),
                     "searches_hiring": _from_lines(s_hiring),
                     "searches_launch": _from_lines(s_launch),
+                    "searches_growth": _from_lines(s_growth),
                     "bio_searches": _from_lines(bio_searches)}), SEEDS_PATH)
                 st.session_state["toast"] = "Query bank saved."
                 st.rerun()

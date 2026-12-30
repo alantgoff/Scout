@@ -94,7 +94,7 @@ def test_source_specific_config_is_only_checked_when_the_source_is_active(tmp_pa
     assert checks["GitHub topics"].status == "warn"
     assert checks["RSS feeds"].status == "info"
     # An idea-stage thesis runs arXiv only: none of those apply.
-    idea = _config(tmp_path, settings=anonymous, thesis=Thesis(target_stages=["idea"]))
+    idea = _config(tmp_path, settings=anonymous, thesis=Thesis(target_stages=["idea"], tracks=["early"]))
     assert not {"SEC User-Agent", "GitHub topics", "RSS feeds"} & set(idea)
 
 

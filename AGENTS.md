@@ -392,6 +392,11 @@ scout/
                     `scout resolve`; store.unresolved_leads interleaves
                     sources so a filing day cannot starve headlines. No
                     stage label is ever inferred from an amount.
+  tracks.py         Early (pre-seed, seed) vs growth (Series B, C), pure.
+                    track_of(lead, thesis): last round A or later, or scaling
+                    with no round on file → growth. thesis.tracks turns either
+                    off. take_per_track splits the paid passes (audit, funding
+                    check); growth_hint reserves classification slots.
   window.py         Entry window, pure. entry_window(lead, params) is the
                     multiplier score_breakdown applies for being LATE:
                     announced round (signal_params.round_multipliers), no
