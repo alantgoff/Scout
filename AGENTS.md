@@ -79,6 +79,7 @@ uv run pytest -q                 # ~770 tests, ~30s, no network (incl. AppTest U
 ./scout-cli ui                   # Streamlit workspace on :8501
 ./scout-cli doctor               # readiness: keys, seeds, worker, per-source reachability
 ./start                          # user-facing launcher: sync → seed-if-empty → serve → open browser
+macos/build.sh                   # Scout.app + Scout.dmg (needs a Mac): Swift window over scout/desktop.py
 docker compose up -d             # self-host: workspace + worker in containers (deploy/docker/)
 
 # multiplayer / background

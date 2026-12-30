@@ -28,6 +28,24 @@ No API keys needed to look around — `./start` seeds a sample dataset and opens
 the workspace at `localhost:8501`. On macOS, double-click **`Scout.command`**
 in Finder instead.
 
+### The Mac app
+
+**[Download Scout.dmg](https://github.com/alantgoff/Scout/releases/latest/download/Scout.dmg)**
+(Apple silicon, macOS 12+). It has its own window and Dock icon, and needs no
+terminal, Python or uv. Drag it to Applications and open it. macOS can't verify
+the app because it isn't notarized, so the first time go to **System Settings →
+Privacy & Security → Open Anyway**.
+
+Everyone who installs it gets their own private workspace; nothing is shared
+between people. Keys go in **Scout → API Keys**. The database is
+`~/.scout/scout.db`, the same one `./start` uses, and it is backed up to
+`~/.scout/backups` before a new version first opens it. Your thesis and `.env`
+live in `~/Library/Application Support/Scout` and survive updates. Runs you
+start keep going if you quit; schedules need `./scout-cli worker`.
+
+Build it yourself with `macos/build.sh`, or `macos/build.sh --install`. Every
+merge to `main` publishes a new release.
+
 ---
 
 ## The six pages

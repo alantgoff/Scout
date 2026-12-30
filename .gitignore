@@ -29,3 +29,6 @@ docs/
 # Self-host (docker compose) secrets — copy from deploy/docker/scout.env.example
 scout.env
 .streamlit/secrets.toml
+
+# Built Mac app (macos/build.sh)
+dist/
