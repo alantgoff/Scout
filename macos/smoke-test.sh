@@ -21,7 +21,7 @@ xattr -r -w com.apple.quarantine "00c1;$(printf %x "$(date +%s)");Safari;" /Appl
 open_and_wait() {
   open /Applications/Scout.app
   for _ in $(seq 1 180); do
-    PORT=$(pgrep -fl 'streamlit run' | sed -n 's/.*--server.port \([0-9]*\).*/\1/p' | head -1)
+    PORT=$(pgrep -fl 'streamlit run' | sed -n 's/.*--server.port \([0-9]*\).*/\1/p' | head -1) || true
     if [[ -n "$PORT" ]] && curl -fs "http://127.0.0.1:$PORT/_stcore/health" >/dev/null; then return; fi
     sleep 1
   done
