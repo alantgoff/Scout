@@ -38,7 +38,6 @@ open_and_wait
 echo "✓ first launch answered after ${SECONDS}s on port $PORT"
 sleep 25
 screencapture -x dist/first-launch.png || true
-sips -Z 1100 -s format jpeg -s formatOptions 55 dist/first-launch.png --out /tmp/s.jpg >/dev/null && { echo SHOT-BEGIN; base64 -i /tmp/s.jpg | fold -w 1000; echo SHOT-END; }
 [[ $(sqlite3 "$HOME/.scout/scout.db" 'select count(*) from leads') -gt 0 ]] || fail "no sample startups"
 grep -q Traceback "$LOG" && fail "an error was logged"
 quit

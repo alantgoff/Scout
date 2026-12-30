@@ -6,7 +6,8 @@ INSTALLING SCOUT
 3. Open System Settings > Privacy & Security, scroll down, and click
    Open Anyway next to Scout. You only do this once per version.
 
-The first launch takes up to a minute and starts you off with sample startups.
+The first launch takes up to a minute. Press Run Scout to find startups; until
+then, a few made-up examples are under Pre-launch Watch on the left.
 
 YOUR DATA
 Everything stays on your Mac. Nobody else sees your startups, notes or keys.
