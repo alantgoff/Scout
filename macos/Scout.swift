@@ -148,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         var size = socklen_t(MemoryLayout<sockaddr_in>.size)
         let ok = withUnsafeMutablePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0
+                Darwin.bind(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0
             }
         }
         return ok ? UInt16(bigEndian: addr.sin_port) : 8511
